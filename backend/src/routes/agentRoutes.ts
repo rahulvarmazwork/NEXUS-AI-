@@ -21,6 +21,7 @@ import {
   getPublicSharedConversation,
   listInvestigationsForUser,
   reassessInvestigation,
+  runSupervisorPipeline,
   startInvestigation,
   subscribeThreadEvents,
 } from '../../../ai-engine/agent/supervisorGraph.ts';
@@ -35,6 +36,7 @@ import {
   streamBidMitraResponse,
   ZERO_DOCS_DISCLOSURE,
 } from '../../../ai-engine/llm/geminiClient.ts';
+import { resolveAiProviderStatus } from '../../../ai-engine/llm/providerConfig.ts';
 import { AGENT_TENDER_CATALOG } from '../../../shared/data/tenderCatalog.ts';
 import {
   calculateEmdAndFinancials,
@@ -170,7 +172,19 @@ export function mountAgentRoutes(app: express.Express) {
     }
   });
 
-  // Real Gemini SSE Streaming endpoint for BidMitra · NEXUS AI Copilot
+  app.get('/api/agent/provider-status', async (req, res) => {
+    try {
+      const fresh = req.query['fresh'] === '1' || req.query['fresh'] === 'true';
+      const status = await resolveAiProviderStatus({ fresh });
+      res.json({ provider: status });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to determine AI provider status.',
+      });
+    }
+  });
+
+  // Provider-aware SSE Streaming endpoint for BidMitra · NEXUS AI Copilot
   app.post('/api/agent/bidmitra/stream', requireCsrfOrigin, requireAuth, async (req: AuthedRequest, res) => {
     const rl = checkRateLimit(`bidmitra:${req.authUser!.id}`, 60, 10 * 60 * 1000);
     if (!rl.allowed) {
@@ -267,6 +281,79 @@ export function mountAgentRoutes(app: express.Express) {
     sendEvent('thread', { threadId, userMessageId: userMsgId });
 
     try {
+      const providerStatus = await resolveAiProviderStatus();
+
+      // Strictly enforce Gemini billing lock & key check BEFORE any network request
+      if (providerStatus.configuredProvider === 'gemini' && providerStatus.activeMode === 'gemini-blocked') {
+        sendEvent('error', { error: providerStatus.message, threadId, providerStatus });
+        res.end();
+        return;
+      }
+
+      // If AI_PROVIDER=ollama or local, NEVER call Gemini or emit Gemini auth errors.
+      if (providerStatus.configuredProvider !== 'gemini') {
+        const localStatusLabel =
+          providerStatus.activeMode === 'ollama'
+            ? `Running via Ollama (${providerStatus.model})…`
+            : 'Running local fallback engine…';
+        sendEvent('status', { label: localStatusLabel });
+
+        const localProfile: AgentCompanyProfile = {
+          companyId: existingProfile.companyId || 'cmp_primary',
+          legalName: existingProfile.legalName || '',
+          businessType: existingProfile.businessType || '',
+          state: existingProfile.state || '',
+          turnoverCr: existingProfile.turnoverCr ?? null,
+          yearsExperience: existingProfile.yearsExperience ?? null,
+          certifications: Array.isArray(existingProfile.certifications) ? existingProfile.certifications : [],
+          serviceCategories: Array.isArray(existingProfile.serviceCategories) ? existingProfile.serviceCategories : [],
+          gstRegistered: existingProfile.gstRegistered ?? null,
+          cinOrMsme: existingProfile.cinOrMsme || '',
+          pastSimilarWorksCount: existingProfile.pastSimilarWorksCount ?? null,
+          largestCompletedWorkCr: existingProfile.largestCompletedWorkCr ?? null,
+          availableEmdLakhs: existingProfile.availableEmdLakhs ?? null,
+          isMsme: existingProfile.isMsme ?? null,
+        };
+
+        const fullReport = await runSupervisorPipeline({
+          threadId,
+          userId,
+          companyId: localProfile.companyId || 'cmp_primary',
+          userMessage: messageText,
+          tenderId,
+          profile: localProfile,
+          agentMode: mode,
+          isReassessment: nlp.intent === 'reassessment',
+        });
+
+        const latestAssistant = [...fullReport.messages].reverse().find((m) => m.role === 'assistant');
+        const replyText = latestAssistant?.content || fullReport.executiveSummary || '';
+        const providerNote =
+          providerStatus.statusCode === 'ollama_unavailable_fallback'
+            ? `\n\n> **Provider:** Ollama server unavailable — generated via local fallback engine (no paid cloud AI called).`
+            : '';
+        const streamedReply = `${replyText}${providerNote}`.trim();
+
+        if (streamedReply) {
+          sendEvent('delta', { text: streamedReply });
+        }
+
+        const sources = (fullReport.evidence || [])
+          .filter((ev) => ev.sourceUrl)
+          .map((ev) => ({ url: ev.sourceUrl!, title: ev.documentTitle || ev.sourceName || ev.sourceUrl! }));
+
+        sendEvent('done', {
+          report: fullReport,
+          model: providerStatus.model,
+          sources,
+          incomplete: false,
+          executionStatus: 'completed',
+          providerStatus,
+        });
+        res.end();
+        return;
+      }
+
       // Load prior messages for context
       const priorRows = db
         .prepare(
@@ -537,6 +624,7 @@ export function mountAgentRoutes(app: express.Express) {
         incomplete: executionStatus !== 'completed',
         incompleteReason: result.incompleteReason,
         executionStatus,
+        providerStatus,
       });
       res.end();
     } catch (err) {

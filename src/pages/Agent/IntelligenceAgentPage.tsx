@@ -12,7 +12,9 @@ import type {
 import { useAuth } from '../../context/AuthContext';
 import { useNexus } from '../../context/NexusContext';
 import {
+  type AgentProviderStatus,
   decideAgentApprovalApi,
+  getAgentProviderStatusApi,
   getAgentReportApi,
   getEvidenceDetailApi,
   reassessInvestigationApi,
@@ -100,6 +102,8 @@ export function IntelligenceAgentPage({
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [liveEvents, setLiveEvents] = useState<AgentWorkflowEvent[]>([]);
   const [focusTrigger, setFocusTrigger] = useState(0);
+  const [providerStatus, setProviderStatus] = useState<AgentProviderStatus | null>(null);
+  const [loadingProvider, setLoadingProvider] = useState(false);
   const lastRetryRef = useRef<(() => void) | null>(null);
 
   const [attachments, setAttachments] = useState<UploadedAttachmentItem[]>([]);
@@ -128,6 +132,22 @@ export function IntelligenceAgentPage({
     }
     objectUrlsRef.current.clear();
   }, []);
+
+  const refreshProviderStatus = useCallback(async (fresh = false) => {
+    setLoadingProvider(true);
+    try {
+      const res = await getAgentProviderStatusApi(fresh);
+      if (res.ok && res.data.provider) {
+        setProviderStatus(res.data.provider);
+      }
+    } finally {
+      setLoadingProvider(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshProviderStatus(false);
+  }, [refreshProviderStatus]);
 
   useEffect(() => {
     return () => {
@@ -493,10 +513,11 @@ export function IntelligenceAgentPage({
             onStatus: (label) => setStreamingStatus(label),
             onDelta: (chunk) => setStreamingText((prev) => prev + chunk),
             onReset: () => setStreamingText(''),
-            onDone: ({ report: doneReport, incomplete, incompleteReason }) => {
+            onDone: ({ report: doneReport, incomplete, incompleteReason, providerStatus: nextStatus }) => {
               setStreamingText('');
               setReport(doneReport);
               setLiveEvents(doneReport.events || []);
+              if (nextStatus) setProviderStatus(nextStatus);
               emitHistoryUpdated();
               if (createdThreadId) {
                 loadedThreadIdRef.current = createdThreadId;
@@ -511,8 +532,9 @@ export function IntelligenceAgentPage({
                 lastRetryRef.current = null;
               }
             },
-            onError: (errMsg) => {
+            onError: (errMsg, nextStatus) => {
               setStreamingText('');
+              if (nextStatus) setProviderStatus(nextStatus);
               setErrorBanner(errMsg);
             },
           },
@@ -612,10 +634,11 @@ export function IntelligenceAgentPage({
             onStatus: (label) => setStreamingStatus(label),
             onDelta: (chunk) => setStreamingText((prev) => prev + chunk),
             onReset: () => setStreamingText(''),
-            onDone: ({ report: doneReport, incomplete, incompleteReason }) => {
+            onDone: ({ report: doneReport, incomplete, incompleteReason, providerStatus: nextStatus }) => {
               setStreamingText('');
               setReport(doneReport);
               setLiveEvents(doneReport.events || []);
+              if (nextStatus) setProviderStatus(nextStatus);
               emitHistoryUpdated();
               if (incomplete) {
                 setErrorBanner(
@@ -626,8 +649,9 @@ export function IntelligenceAgentPage({
                 lastRetryRef.current = null;
               }
             },
-            onError: (errMsg) => {
+            onError: (errMsg, nextStatus) => {
               setStreamingText('');
+              if (nextStatus) setProviderStatus(nextStatus);
               if (!options?.regenerate) {
                 setReport((prev) =>
                   prev
@@ -869,6 +893,9 @@ export function IntelligenceAgentPage({
       <ChatHeader
         report={report}
         submitting={submitting}
+        providerStatus={providerStatus}
+        loadingProvider={loadingProvider}
+        onRefreshProvider={() => void refreshProviderStatus(true)}
         onNewChat={resetToNewChat}
         onReassess={() => void handleReassess()}
         onOpenReportModal={() => {

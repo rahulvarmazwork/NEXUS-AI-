@@ -1,41 +1,40 @@
 import type express from 'express';
-import {
-  AI_PROVIDER,
-  ALLOW_PAID_CLOUD_AI,
-  OLLAMA_BASE_URL,
-  OLLAMA_MODEL,
-  checkOllamaReachable,
-} from '../../../ai-engine/llm/ollamaClient.ts';
+import { resolveAiProviderStatus } from '../../../ai-engine/llm/providerConfig.ts';
 
 export function mountHealthRoutes(app: express.Express) {
   app.get('/api/v1/health', async (_req, res) => {
-    const ollamaReachable = await checkOllamaReachable();
+    const provider = await resolveAiProviderStatus();
     res.json({
       status: 'ok',
       service: 'nexus-ai-api',
-      zeroCostMode: true,
-      paidCloudAiAllowed: ALLOW_PAID_CLOUD_AI,
-      aiProvider: ollamaReachable ? `ollama (${OLLAMA_MODEL})` : 'local-deterministic-fallback',
-      ollamaReachable,
+      zeroCostMode: provider.zeroCost,
+      paidCloudAiAllowed: provider.paidCloudAiAllowed,
+      aiProvider: provider.activeMode === 'ollama' ? `ollama (${provider.model})` : provider.activeMode,
+      aiProviderStatus: provider.statusCode,
+      ollamaReachable: provider.ollamaReachable,
       databaseMode: process.env.PGHOST || process.env.DATABASE_URL ? 'postgresql-configured' : 'local-sqlite-auth-db',
       as_of: new Date().toISOString(),
     });
   });
 
   app.get('/api/v1/infra/status', async (_req, res) => {
-    const ollamaReachable = await checkOllamaReachable();
+    const provider = await resolveAiProviderStatus();
     res.json({
-      zero_cost_enforced: true,
-      monthly_budget_target_inr: 0,
-      billing_lock_enabled: !ALLOW_PAID_CLOUD_AI,
+      zero_cost_enforced: provider.zeroCost,
+      monthly_budget_target_inr: provider.zeroCost ? 0 : null,
+      billing_lock_enabled: !provider.paidCloudAiAllowed,
       cloud_sql_removed: true,
       firebase_removed: true,
       ai: {
-        configured_provider: AI_PROVIDER,
-        ollama_url: OLLAMA_BASE_URL,
-        ollama_model: OLLAMA_MODEL,
-        ollama_reachable: ollamaReachable,
-        active_mode: ollamaReachable ? 'ollama-local' : 'local-deterministic-fallback',
+        configured_provider: provider.configuredProvider,
+        active_mode: provider.activeMode,
+        status_code: provider.statusCode,
+        status_label: provider.label,
+        status_message: provider.message,
+        model: provider.model,
+        gemini_key_configured: provider.geminiKeyConfigured,
+        ollama_url: provider.ollamaUrl,
+        ollama_reachable: provider.ollamaReachable,
       },
       database: {
         schema_sql_path: 'database/schemas/schema.sql',

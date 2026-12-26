@@ -1,7 +1,19 @@
-export const AI_PROVIDER = (process.env.AI_PROVIDER || 'ollama').toLowerCase();
-export const ALLOW_PAID_CLOUD_AI = process.env.ALLOW_PAID_CLOUD_AI === 'true';
-export const OLLAMA_BASE_URL = (process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').replace(/\/$/, '');
-export const OLLAMA_MODEL = process.env.OLLAMA_MODEL || 'llama3.2:3b';
+import {
+  checkDynamicOllamaReachable,
+  getConfiguredAiProvider,
+  getOllamaBaseUrl,
+  getOllamaModel,
+  isPaidCloudAiAllowed,
+  resetOllamaReachabilityCache,
+} from './providerConfig.ts';
+
+// Kept for backward compatibility with existing startup log and tests.
+export const AI_PROVIDER = getConfiguredAiProvider();
+export const ALLOW_PAID_CLOUD_AI = isPaidCloudAiAllowed();
+export const OLLAMA_BASE_URL = getOllamaBaseUrl();
+export const OLLAMA_MODEL = getOllamaModel();
+
+export { resetOllamaReachabilityCache };
 
 export function parseJsonResponse(raw: string | undefined): unknown {
   const cleaned = (raw || '').trim();
@@ -15,26 +27,8 @@ export function parseJsonResponse(raw: string | undefined): unknown {
   return JSON.parse(unfenced);
 }
 
-let cachedReachable: { value: boolean; checkedAt: number } | null = null;
-const REACHABLE_CACHE_TTL_MS = 60_000;
-
-export async function checkOllamaReachable(): Promise<boolean> {
-  if (AI_PROVIDER !== 'ollama') return false;
-  const now = Date.now();
-  if (cachedReachable && now - cachedReachable.checkedAt < REACHABLE_CACHE_TTL_MS) {
-    return cachedReachable.value;
-  }
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 200);
-    const resp = await fetch(`${OLLAMA_BASE_URL}/api/tags`, { signal: controller.signal });
-    clearTimeout(timer);
-    cachedReachable = { value: resp.ok, checkedAt: now };
-    return resp.ok;
-  } catch {
-    cachedReachable = { value: false, checkedAt: now };
-    return false;
-  }
+export async function checkOllamaReachable(options?: { fresh?: boolean }): Promise<boolean> {
+  return checkDynamicOllamaReachable(options);
 }
 
 export async function callOllama(params: {
@@ -42,19 +36,19 @@ export async function callOllama(params: {
   prompt: string;
   expectJson?: boolean;
 }): Promise<string | null> {
-  if (AI_PROVIDER !== 'ollama') return null;
+  if (getConfiguredAiProvider() !== 'ollama') return null;
   try {
-    const reachable = await checkOllamaReachable();
+    const reachable = await checkDynamicOllamaReachable();
     if (!reachable) return null;
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 6000);
-    const resp = await fetch(`${OLLAMA_BASE_URL}/api/generate`, {
+    const resp = await fetch(`${getOllamaBaseUrl()}/api/generate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: controller.signal,
       body: JSON.stringify({
-        model: OLLAMA_MODEL,
+        model: getOllamaModel(),
         system: params.system,
         prompt: params.prompt,
         stream: false,
@@ -71,13 +65,15 @@ export async function callOllama(params: {
 }
 
 export function getProviderMeta(usedOllama: boolean) {
+  const model = getOllamaModel();
+  const paidAllowed = isPaidCloudAiAllowed();
   return {
-    provider: usedOllama ? `ollama (${OLLAMA_MODEL})` : 'local-deterministic-fallback',
-    model: usedOllama ? OLLAMA_MODEL : 'local-rule-engine-v1',
+    provider: usedOllama ? `ollama (${model})` : 'local-deterministic-fallback',
+    model: usedOllama ? model : 'local-rule-engine-v1',
     zero_cost: true,
-    paid_cloud_ai_blocked: !ALLOW_PAID_CLOUD_AI,
+    paid_cloud_ai_blocked: !paidAllowed,
     note: usedOllama
       ? 'Generated locally via Ollama (₹0 API cost).'
-      : 'Local Ollama server not detected at OLLAMA_BASE_URL — executed deterministic local extraction/analysis at ₹0 (no paid API called).',
+      : 'Ollama server unavailable — executed deterministic local extraction/analysis at ₹0 (no paid API called).',
   };
 }

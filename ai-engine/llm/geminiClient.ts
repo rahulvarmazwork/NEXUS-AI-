@@ -1,8 +1,15 @@
 import { GoogleGenAI } from '@google/genai';
+import {
+  DEFAULT_GEMINI_MODEL,
+  getConfiguredAiProvider,
+  isGeminiKeyConfigured,
+  isPaidCloudAiAllowed,
+  readSanitizedGeminiKey,
+} from './providerConfig.ts';
 
-export const GEMINI_FLASH_MODEL = 'gemini-3.5-flash-lite';
-export const GEMINI_FLASH_LITE_MODEL = 'gemini-3.5-flash-lite';
-export const GEMINI_PRO_MODEL = 'gemini-3.5-flash-lite';
+export const GEMINI_FLASH_MODEL = DEFAULT_GEMINI_MODEL;
+export const GEMINI_FLASH_LITE_MODEL = DEFAULT_GEMINI_MODEL;
+export const GEMINI_PRO_MODEL = DEFAULT_GEMINI_MODEL;
 
 export const ZERO_DOCS_DISCLOSURE =
   'No documents analyzed. Document-based eligibility verification has not been performed.';
@@ -94,16 +101,19 @@ export interface StreamBidMitraResult {
 const SEARCH_UNAVAILABLE_COOLDOWN_MS = 5 * 60 * 1000;
 let searchUnavailableUntil = 0;
 
-function readSanitizedGeminiKey(): string {
-  const raw = process.env.GEMINI_API_KEY || '';
-  return raw.trim().replace(/^(['"])([\s\S]*)\1$/, '$2').trim();
-}
-
 function getGeminiClient(): GoogleGenAI {
+  if (getConfiguredAiProvider() !== 'gemini') {
+    throw new Error('Gemini provider disabled. AI_PROVIDER is not set to "gemini".');
+  }
+  if (!isPaidCloudAiAllowed()) {
+    throw new Error(
+      'Gemini provider disabled. Set ALLOW_PAID_CLOUD_AI=true on the server to enable Gemini API calls.'
+    );
+  }
   const apiKey = readSanitizedGeminiKey();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new Error(
-      'GEMINI_API_KEY is not configured on the server. Add a valid key in Settings > Secrets (or your hosting Environment tab) to enable BidMitra AI responses.'
+      'Gemini API key missing. Add GEMINI_API_KEY in Settings > Secrets (or your hosting Environment variables) and try again.'
     );
   }
   return new GoogleGenAI({
@@ -113,8 +123,11 @@ function getGeminiClient(): GoogleGenAI {
 }
 
 export function isGeminiConfigured(): boolean {
-  const apiKey = readSanitizedGeminiKey();
-  return Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
+  return (
+    getConfiguredAiProvider() === 'gemini' &&
+    isPaidCloudAiAllowed() &&
+    isGeminiKeyConfigured()
+  );
 }
 
 export function isSimpleDefinitionalPrompt(prompt: string, agentMode: string): boolean {
@@ -277,14 +290,23 @@ export function formatGeminiError(err: unknown): string {
   if (/abort|cancel/i.test(raw)) {
     return 'Generation stopped.';
   }
-  if (status === 429 || /\b(RESOURCE_EXHAUSTED|too_many_requests)\b|\brate limit\b|\bquota\b/i.test(raw)) {
-    return 'Gemini API rate limit or quota reached (429). Please wait a moment and click Retry.';
+  if (/Gemini provider disabled/i.test(raw)) {
+    return raw;
   }
-  if (status === 401 || status === 403 || isAuthErrorText(raw) || /\bPERMISSION_DENIED\b/i.test(raw)) {
-    return 'Gemini API authentication failed. Please check GEMINI_API_KEY in Settings > Secrets (or your hosting Environment variables) and try again.';
+  if (/Gemini API key missing/i.test(raw)) {
+    return raw;
+  }
+  if (status === 429 || /\b(RESOURCE_EXHAUSTED|too_many_requests)\b|\brate limit\b|\bquota\b/i.test(raw)) {
+    return 'Gemini API quota exceeded. Please wait a moment and click Retry.';
+  }
+  if (status === 401 || /\b(API_KEY_INVALID|UNAUTHENTICATED|INVALID_API_KEY)\b/i.test(raw) || /^\s*(?:HTTP\s+|Error\s+)?401\b/i.test(raw) || /"code"\s*:\s*401\b/.test(raw)) {
+    return 'Gemini API key invalid. Please verify GEMINI_API_KEY in Settings > Secrets (or your hosting Environment variables) and try again.';
+  }
+  if (status === 403 || isAuthErrorText(raw) || /\bPERMISSION_DENIED\b/i.test(raw)) {
+    return 'Gemini API permission denied for this key or model. Please verify key permissions and billing settings in Google AI Studio.';
   }
   if (status === 404 || /\bNOT_FOUND\b/i.test(raw) || /^\s*(?:HTTP\s+)?404\b/i.test(raw)) {
-    return `Gemini model unavailable (${raw}). Please retry in a moment.`;
+    return `Gemini model (${DEFAULT_GEMINI_MODEL}) is unavailable for this API key. Please check model access and retry.`;
   }
   return raw;
 }

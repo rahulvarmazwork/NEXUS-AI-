@@ -290,6 +290,34 @@ export function subscribeAgentStream(
   };
 }
 
+export interface AgentProviderStatus {
+  configuredProvider: 'ollama' | 'gemini' | 'local';
+  activeMode: 'gemini' | 'ollama' | 'local-fallback' | 'gemini-blocked';
+  statusCode:
+    | 'gemini_ready'
+    | 'gemini_disabled'
+    | 'gemini_key_missing'
+    | 'ollama_ready'
+    | 'ollama_unavailable_fallback'
+    | 'local_fallback_active';
+  label: string;
+  message: string;
+  model: string;
+  paidCloudAiAllowed: boolean;
+  geminiKeyConfigured: boolean;
+  ollamaReachable: boolean;
+  ollamaUrl: string;
+  zeroCost: boolean;
+  asOf: string;
+}
+
+export async function getAgentProviderStatusApi(fresh = false) {
+  return agentRequest<{ provider: AgentProviderStatus }>(
+    fresh ? '/api/agent/provider-status?fresh=1' : '/api/agent/provider-status',
+    { method: 'GET' }
+  );
+}
+
 export interface BidMitraStreamCallbacks {
   onThread?: (data: { threadId: string; userMessageId: string }) => void;
   onStatus?: (label: string) => void;
@@ -302,8 +330,9 @@ export interface BidMitraStreamCallbacks {
     incomplete?: boolean;
     incompleteReason?: string;
     executionStatus?: 'completed' | 'partial' | 'interrupted';
+    providerStatus?: AgentProviderStatus;
   }) => void;
-  onError?: (error: string) => void;
+  onError?: (error: string, providerStatus?: AgentProviderStatus) => void;
 }
 
 export async function streamBidMitraChatApi(
@@ -369,7 +398,7 @@ export async function streamBidMitraChatApi(
       else if (eventName === 'delta') callbacks.onDelta?.(payload.text || '');
       else if (eventName === 'reset') callbacks.onReset?.();
       else if (eventName === 'done') callbacks.onDone?.(payload);
-      else if (eventName === 'error') callbacks.onError?.(payload.error || 'BidMitra error.');
+      else if (eventName === 'error') callbacks.onError?.(payload.error || 'BidMitra error.', payload.providerStatus);
     } catch {
       /* ignore malformed frame */
     }

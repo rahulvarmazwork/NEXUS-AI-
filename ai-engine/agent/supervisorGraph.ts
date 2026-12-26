@@ -603,7 +603,7 @@ function buildAssistantReply(params: {
   }
 }
 
-async function runSupervisorPipeline(params: {
+export async function runSupervisorPipeline(params: {
   threadId: string;
   userId: string;
   companyId: string;
