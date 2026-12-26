@@ -4,10 +4,33 @@ dist/
 coverage/
 .DS_Store
 *.log
-.env*
+
+# Local environment files and secrets
+.env
+.env.*
 !.env.example
+
+# Credentials, keys, certificates, and service-account material
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*.der
+*service-account*.json
+*service_account*.json
+*credentials*.json
+*secret*.json
+secrets/
+credentials/
+private-keys/
+certs/
+
 /data/
 local_uploads/
 *.db
 *.db-shm
 *.db-wal
+*.sqlite
+*.sqlite3

@@ -46,7 +46,7 @@ The project is designed to be **local-first and cost-conscious**: the default pa
 - [Application architecture](#application-architecture)
 - [API integrations and external services](#api-integrations-and-external-services)
 - [Database and data flow](#database-and-data-flow)
-- [Environment variables](#environment-variables)
+- [Environment configuration](#environment-configuration)
 - [Installation guide](#installation-guide)
 - [Local development](#local-development)
 - [Render deployment](#render-deployment)
@@ -207,10 +207,10 @@ The NEXUS AI Agent is the central conversational experience. It is available thr
 2. The frontend validates the request and sends `POST /api/agent/bidmitra/stream` with the session cookie, `X-Requested-With: NEXUS-AI`, CSRF-compatible origin, thread ID, message, optional tender ID, company profile, and agent mode.
 3. The backend applies authentication, CSRF origin checks, input validation, and a per-user rate limit.
 4. The backend loads or creates an `agent_investigations` thread and stores the user message.
-5. `resolveAiProviderStatus()` determines the configured provider:
-   - `AI_PROVIDER=gemini` is blocked if `ALLOW_PAID_CLOUD_AI` is not `true` or `GEMINI_API_KEY` is missing.
-   - `AI_PROVIDER=ollama` checks whether the configured Ollama server is reachable.
-   - `AI_PROVIDER=local` always uses the deterministic local path.
+5. The backend resolves the configured AI provider before generating a response:
+   - Paid cloud AI is blocked unless it has been explicitly enabled and a valid credential is configured.
+   - Local model mode checks whether the configured Ollama server is reachable.
+   - Deterministic local mode always uses the rule-based processing path.
 6. For non-Gemini providers, the backend runs `runSupervisorPipeline()`, a deterministic multi-step workflow covering intent understanding, tender matching, evidence retrieval, eligibility/risk checks, solutions/tasks, and report generation. Ollama may optionally polish an executive summary when reachable.
 7. For a ready Gemini provider, the backend builds context from the company profile, selected tender, uploaded document excerpts, deterministic eligibility pre-checks, historical award lookup, EMD calculations when requested, and recent conversation history. It then streams a Gemini response and can request Google Search grounding.
 8. The backend emits SSE events (`thread`, `status`, `delta`, `reset`, `done`, or `error`) and persists messages, evidence, workflow events, checkpoints, and report state in SQLite.
@@ -229,12 +229,12 @@ The agent API also includes non-streaming and management endpoints such as:
 
 #### AI provider behavior
 
-| Provider setting | Behavior |
+| Provider mode | Behavior |
 | --- | --- |
-| `AI_PROVIDER=ollama` | Default. Uses local Ollama when reachable; otherwise deterministic local engines. |
-| `AI_PROVIDER=local` | Forces the deterministic local engine path. |
-| `AI_PROVIDER=gemini` | Requires `ALLOW_PAID_CLOUD_AI=true` and `GEMINI_API_KEY`; otherwise requests are blocked before any paid call. |
-| `ALLOW_PAID_CLOUD_AI=false` | Hard billing lock. Paid cloud AI cannot be invoked accidentally. |
+| Local model mode | Default. Uses Ollama when reachable; otherwise deterministic local engines. |
+| Deterministic local mode | Forces the rule-based/local processing path. |
+| Paid cloud mode | Requires explicit enablement and a valid server-side credential; otherwise requests are blocked before any paid call. |
+| Paid-cloud lock | Paid cloud AI cannot be invoked accidentally. |
 
 The deterministic fallback is **not** presented as a generative model. It is a rule-based/local extraction and analysis engine (`local-rule-engine-v1` in provider metadata). Ollama is an optional local model path. Gemini is the only configured paid cloud path and is disabled unless explicitly enabled.
 
@@ -355,7 +355,7 @@ flowchart TD
 
 ### Architecture notes
 
-- `server.ts` is the thin process entrypoint. It initializes SQLite, creates the Express app, attaches Vite middleware in development, serves `dist/` in production, and listens on `PORT`.
+- `server.ts` is the thin process entrypoint. It initializes SQLite, creates the Express app, attaches Vite middleware in development, serves `dist/` in production, and listens on the configured port.
 - `backend/src/app.ts` mounts route modules and applies JSON parsing, cookies, and security headers.
 - `backend/src/middleware/authMiddleware.ts` provides `requireAuth`, `requireRole`, and `requireCsrfOrigin`.
 - `ai-engine/` contains the agent pipeline, document parsing, LLM clients, retrieval-style document Q&A, market analysis, and orchestration fallbacks.
@@ -388,7 +388,7 @@ flowchart TD
     E1 --> END
 ```
 
-The diagram reflects the actual provider gate in `agentRoutes.ts`: paid Gemini is never called unless both `AI_PROVIDER=gemini` and `ALLOW_PAID_CLOUD_AI=true` are set and a valid `GEMINI_API_KEY` exists. The non-Gemini path uses the deterministic supervisor pipeline rather than pretending to be generative AI.
+The diagram reflects the actual provider gate in `agentRoutes.ts`: paid Gemini is never called unless cloud AI has been explicitly enabled and a valid server-side credential exists. The non-Gemini path uses the deterministic supervisor pipeline rather than pretending to be generative AI.
 
 ---
 
@@ -500,10 +500,10 @@ NEXUS AI uses a single Node.js process:
 
 | Service | Status | How it is used |
 | --- | --- | --- |
-| Google OAuth 2.0 | Optional | `/api/auth/google/url` and `/auth/callback`; requires `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. |
+| Google OAuth 2.0 | Optional | `/api/auth/google/url` and `/auth/callback`; requires Google OAuth credentials configured on the server. |
 | SMTP email | Optional | Verification and password-reset emails through Nodemailer; local preview fallback when SMTP is not configured. |
-| Ollama | Optional/default local AI | `OLLAMA_BASE_URL` and `OLLAMA_MODEL`; used for local model calls when reachable. |
-| Google Gemini | Optional paid cloud | `AI_PROVIDER=gemini`, `ALLOW_PAID_CLOUD_AI=true`, and `GEMINI_API_KEY`; supports streaming and Google Search grounding. |
+| Ollama | Optional/default local AI | Uses the configured local Ollama endpoint and model for local model calls when reachable. |
+| Google Gemini | Optional paid cloud | Requires explicit paid-cloud enablement and a server-side Gemini credential; supports streaming and Google Search grounding. |
 | Official procurement portals | Reference/outbound links | Sources such as CPPP, GeM, GePNIC, and state portals are linked or listed in the source registry; no live scraping integration is implemented. |
 | Market data providers | Not integrated | Trader pages use bundled sample/delayed data; licensed exchange feeds are not connected. |
 | Broker/exchange APIs | Not integrated | Portfolio and journal features are manual/local. |
@@ -515,7 +515,7 @@ NEXUS AI uses a single Node.js process:
 
 ### Database technology
 
-The application uses **SQLite through Node's built-in `node:sqlite` module**. The database file is controlled by `AUTH_DB_PATH` and defaults to `./data/nexus_auth.db`. The database is initialized with WAL mode, foreign keys, and a busy timeout.
+The application uses **SQLite through Node's built-in `node:sqlite` module**. The database file defaults to `./data/nexus_auth.db` and can be relocated through server configuration. The database is initialized with WAL mode, foreign keys, and a busy timeout.
 
 Migrations in `database/migrations/` create and evolve tables for:
 
@@ -525,7 +525,7 @@ Migrations in `database/migrations/` create and evolve tables for:
 
 ### File storage
 
-Uploaded avatars, workspace documents, and agent documents are stored under `UPLOAD_STORAGE_DIR`, default `./local_uploads`. Uploads are validated, scanned heuristically, hashed with SHA-256, and stored with metadata in SQLite.
+Uploaded avatars, workspace documents, and agent documents are stored under the configured upload directory, default `./local_uploads`. Uploads are validated, scanned heuristically, hashed with SHA-256, and stored with metadata in SQLite.
 
 ### Browser-local state
 
@@ -541,7 +541,7 @@ These browser-local records are not a substitute for account-level persistence.
 
 ### PostgreSQL note
 
-`docker-compose.yml` can start a local PostgreSQL 16 container and mount `database/schemas/schema.sql`, and health reporting can recognize PostgreSQL-related environment variables. However, the inspected Express runtime persists application data through SQLite; PG variables are not a verified runtime database switch for the main app.
+`docker-compose.yml` can start a local PostgreSQL 16 container and mount `database/schemas/schema.sql`, and health reporting can recognize PostgreSQL-related configuration. However, the inspected Express runtime persists application data through SQLite; Postgres settings are not a verified runtime database switch for the main app.
 
 ### Render persistence caveat
 
@@ -549,50 +549,11 @@ Render free-tier web services use ephemeral filesystems. SQLite data and uploade
 
 ---
 
-## Environment variables
+## Environment configuration
 
-Copy `.env.example` to `.env` for local development. Never commit real secrets.
+Configure required environment variables securely through your local environment or hosting provider. Never commit credentials or secrets to version control.
 
-| Variable | Purpose | Required | Default |
-| --- | --- | --- | --- |
-| `NODE_VERSION` | Node runtime version for Render | Render recommended | `22` |
-| `NODE_ENV` | Runtime environment | Recommended | development unless set; Render uses `production` |
-| `PORT` | Server port | Optional | `3000` / Render-managed |
-| `AI_PROVIDER` | AI provider selection: `ollama`, `gemini`, or `local` | Optional | `ollama` |
-| `ALLOW_PAID_CLOUD_AI` | Hard gate for paid cloud AI | Safety-critical | `false` |
-| `OLLAMA_BASE_URL` | Ollama server URL | Optional | `http://127.0.0.1:11434` |
-| `OLLAMA_MODEL` | Ollama model name | Optional | `llama3.2:3b` |
-| `GEMINI_API_KEY` | Gemini API credential | Conditional | empty |
-| `AUTH_DB_PATH` | SQLite database file path | Optional | `./data/nexus_auth.db` |
-| `UPLOAD_STORAGE_DIR` | Uploaded file storage directory | Optional | `./local_uploads` |
-| `APP_URL` | Public application URL for links/OAuth/CORS | Recommended in production | request-host fallback |
-| `CORS_ORIGIN` | Allowed separate frontend origin(s) | Conditional | empty |
-| `FRONTEND_URL` | Separate frontend URL / CORS fallback | Conditional | empty |
-| `VITE_API_BASE_URL` | Frontend API base for split deployments | Conditional | same-origin empty |
-| `GOOGLE_CLIENT_ID` | Google OAuth client ID | Optional | empty |
-| `GOOGLE_CLIENT_SECRET` | Google OAuth client secret | Optional secret | empty |
-| `ADMIN_BOOTSTRAP_PASSCODE` | Optional initial admin claim passcode | Optional | empty |
-| `SMTP_HOST` | SMTP host for email delivery | Optional | empty |
-| `SMTP_PORT` | SMTP port | Optional | `587` |
-| `SMTP_USER` | SMTP username | Optional | empty |
-| `SMTP_PASS` | SMTP password/app password | Optional secret | empty |
-| `SMTP_FROM` | Sender identity | Optional | empty |
-| `PGHOST` | Optional local Postgres host for Docker/health reporting | Optional | `127.0.0.1` in example |
-| `PGPORT` | Optional local Postgres port | Optional | `5432` in example |
-| `PGDATABASE` | Optional local Postgres database name | Optional | `nexus_ai` in example |
-| `PGUSER` | Optional local Postgres user | Optional | `nexus_dev` in example |
-| `PGPASSWORD` | Optional local Postgres password | Optional secret | example-only value |
-| `DATABASE_URL` | Optional Postgres/Supabase-style connection string reference | Optional | empty |
-| `AGENT_INTERNAL_SECRET` | Shared secret for the standalone Python `agent_service` only | Optional | empty |
-| `DISABLE_HMR` | Disables Vite HMR/file watching in development | Dev only | unset |
-
-### Secret-handling rules
-
-- Never upload real API keys, OAuth secrets, SMTP passwords, or `.env` files to GitHub.
-- Keep `.env` local; `.env.example` is the safe template.
-- Store production secrets in Render Environment variables, not in source code.
-- Do not set `ALLOW_PAID_CLOUD_AI=true` or add `GEMINI_API_KEY` unless paid cloud usage is explicitly approved.
-- Treat `ADMIN_BOOTSTRAP_PASSCODE`, `GOOGLE_CLIENT_SECRET`, `SMTP_PASS`, `PGPASSWORD`, and `GEMINI_API_KEY` as secrets.
+Use `.env.example` only as a template for local development, and keep real values in your local environment or the hosting provider's secret settings. Production secrets must remain in Render Environment settings and must never be copied into source files, frontend bundles, logs, or public documentation.
 
 ---
 
@@ -635,7 +596,7 @@ Windows PowerShell:
 copy .env.example .env
 ```
 
-For a basic zero-cost local run, the defaults are usually enough. Set `APP_URL=http://localhost:3000` if you want stable local links. Add Google, SMTP, Ollama, or Gemini values only when those optional integrations are needed.
+For a basic zero-cost local run, the defaults are usually enough. If you need stable local links or optional integrations, configure the corresponding values securely in your local environment; `.env.example` is only a template and must not contain real secrets.
 
 ### Step 4 — run the application
 
@@ -678,7 +639,7 @@ Expected response includes `"status":"ok"` and provider/database metadata.
 
 ### Optional local Ollama
 
-Install Ollama, pull the configured model, and ensure `OLLAMA_BASE_URL` points to it:
+Install Ollama, pull the configured model, and point your local environment at the running Ollama server:
 
 ```bash
 ollama pull llama3.2:3b
@@ -736,25 +697,7 @@ The repository includes `render.yaml`, a Render Blueprint for a free-tier Node w
 
 ### Render environment recommendations
 
-Set at minimum:
-
-```text
-NODE_VERSION=22
-NODE_ENV=production
-AI_PROVIDER=ollama
-ALLOW_PAID_CLOUD_AI=false
-AUTH_DB_PATH=./data/nexus_auth.db
-UPLOAD_STORAGE_DIR=./local_uploads
-APP_URL=https://your-service.onrender.com
-```
-
-Add optional secrets only when needed:
-
-- `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`
-- `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`
-- `ADMIN_BOOTSTRAP_PASSCODE`
-- `OLLAMA_BASE_URL` and `OLLAMA_MODEL` if using an external Ollama endpoint
-- `GEMINI_API_KEY` only with explicit approval for paid cloud AI
+Keep production secrets in Render Environment settings only. Use the repository's environment template for supported variable names, but do not commit real values. Keep paid cloud AI disabled unless explicitly approved, and configure only the integrations you intend to use.
 
 ### Current live deployment
 
