@@ -91,11 +91,19 @@ export interface StreamBidMitraResult {
   incompleteReason?: string;
 }
 
+const SEARCH_UNAVAILABLE_COOLDOWN_MS = 5 * 60 * 1000;
+let searchUnavailableUntil = 0;
+
+function readSanitizedGeminiKey(): string {
+  const raw = process.env.GEMINI_API_KEY || '';
+  return raw.trim().replace(/^(['"])([\s\S]*)\1$/, '$2').trim();
+}
+
 function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
+  const apiKey = readSanitizedGeminiKey();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new Error(
-      'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets to enable BidMitra AI responses.'
+      'GEMINI_API_KEY is not configured on the server. Add a valid key in Settings > Secrets (or your hosting Environment tab) to enable BidMitra AI responses.'
     );
   }
   return new GoogleGenAI({
@@ -105,7 +113,8 @@ function getGeminiClient(): GoogleGenAI {
 }
 
 export function isGeminiConfigured(): boolean {
-  return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim());
+  const apiKey = readSanitizedGeminiKey();
+  return Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
 }
 
 export function isSimpleDefinitionalPrompt(prompt: string, agentMode: string): boolean {
@@ -230,19 +239,52 @@ async function extractErrorDetails(err: unknown): Promise<string> {
   return detail && !base.includes(detail) ? `${base} :: ${detail.slice(0, 600)}` : base;
 }
 
+function getHttpStatus(err: unknown): number | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const e = err as Record<string, any>;
+  if (typeof e.status === 'number') return e.status;
+  if (typeof e.statusCode === 'number') return e.statusCode;
+  if (typeof e.httpMeta?.response?.status === 'number') return e.httpMeta.response.status;
+  const msg = err instanceof Error ? err.message : '';
+  const match = msg.match(/^\s*(?:HTTP\s+|Error\s+)?(400|401|403|404|429|500|502|503|504)\b/i);
+  return match ? Number(match[1]) : undefined;
+}
+
+function isAuthErrorText(raw: string): boolean {
+  return (
+    /\b(API_KEY_INVALID|UNAUTHENTICATED|INVALID_API_KEY)\b/i.test(raw) ||
+    /^\s*(?:HTTP\s+|Error\s+)?(401|403)\b/i.test(raw) ||
+    /"code"\s*:\s*(401|403)\b/.test(raw) ||
+    /"status"\s*:\s*"(UNAUTHENTICATED|PERMISSION_DENIED)"/i.test(raw)
+  );
+}
+
+function isSearchFallbackEligible(raw: string, status?: number): boolean {
+  if (status === 400 || status === 403 || status === 429) return true;
+  if (
+    /google_search|search grounding|grounding|tool|INVALID_ARGUMENT|PERMISSION_DENIED|RESOURCE_EXHAUSTED|quota|rate limit|too_many_requests/i.test(
+      raw
+    )
+  ) {
+    return true;
+  }
+  return /^\s*(?:HTTP\s+|Error\s+)?(400|403|429)\b/i.test(raw);
+}
+
 export function formatGeminiError(err: unknown): string {
+  const status = getHttpStatus(err);
   const raw = err instanceof Error ? err.message : String(err || 'Unknown AI error');
-  if (/API_KEY_INVALID|PERMISSION_DENIED|403|401/i.test(raw)) {
-    return 'Gemini API authentication failed. Please check GEMINI_API_KEY in Settings > Secrets and try again.';
-  }
-  if (/RESOURCE_EXHAUSTED|429|quota/i.test(raw)) {
-    return 'Gemini API rate limit or quota reached (429). Please wait a moment and click Retry.';
-  }
-  if (/NOT_FOUND|404/i.test(raw)) {
-    return `Gemini model unavailable (${raw}). Please retry in a moment.`;
-  }
   if (/abort|cancel/i.test(raw)) {
     return 'Generation stopped.';
+  }
+  if (status === 429 || /\b(RESOURCE_EXHAUSTED|too_many_requests)\b|\brate limit\b|\bquota\b/i.test(raw)) {
+    return 'Gemini API rate limit or quota reached (429). Please wait a moment and click Retry.';
+  }
+  if (status === 401 || status === 403 || isAuthErrorText(raw) || /\bPERMISSION_DENIED\b/i.test(raw)) {
+    return 'Gemini API authentication failed. Please check GEMINI_API_KEY in Settings > Secrets (or your hosting Environment variables) and try again.';
+  }
+  if (status === 404 || /\bNOT_FOUND\b/i.test(raw) || /^\s*(?:HTTP\s+)?404\b/i.test(raw)) {
+    return `Gemini model unavailable (${raw}). Please retry in a moment.`;
   }
   return raw;
 }
@@ -278,7 +320,8 @@ export async function streamBidMitraResponse(
   const simplePrompt = isSimpleDefinitionalPrompt(params.prompt, params.agentMode);
   const useDeep = !simplePrompt && shouldUseDeepModel(params.prompt, params.agentMode);
   const model = useDeep ? GEMINI_PRO_MODEL : GEMINI_FLASH_MODEL;
-  const useSearch = params.needsSearch ?? shouldUseSearchGrounding(params.prompt, params.agentMode);
+  const requestedSearch = params.needsSearch ?? shouldUseSearchGrounding(params.prompt, params.agentMode);
+  const useSearch = requestedSearch && Date.now() >= searchUnavailableUntil;
   const expectsSixStep = !simplePrompt;
 
   if (params.signal?.aborted) {
@@ -349,24 +392,34 @@ export async function streamBidMitraResponse(
       createArgs['tools'] = [{ type: 'google_search' }];
     }
 
+    let searchFallbackNoteForAttempt = '';
     let stream: AsyncIterable<any>;
     try {
       stream = (await ai.interactions.create(createArgs as any)) as unknown as AsyncIterable<any>;
     } catch (err) {
+      const status = getHttpStatus(err);
       const detailed = await extractErrorDetails(err);
-      if (includeSearch && /google_search|tool|400|INVALID_ARGUMENT|429|RESOURCE_EXHAUSTED|quota|rate limit|too_many_requests/i.test(detailed)) {
-        console.warn('[BidMitra] google_search unavailable on current tier, retrying without live web search:', detailed.slice(0, 260));
+      if (includeSearch && isSearchFallbackEligible(detailed, status)) {
+        console.warn('[BidMitra] google_search unavailable on current key/tier, retrying without live web search:', detailed.slice(0, 260));
         delete createArgs['tools'];
-        searchFallbackNote =
-          '\n\n> **Note:** Live Google Search grounding is currently unavailable on this API quota, so this answer uses your verified catalog tender data, uploaded documents, and procurement knowledge.';
+        searchFallbackNoteForAttempt =
+          '\n\n> **Note:** Live Google Search grounding is currently unavailable on this API key/quota, so this answer uses your verified catalog tender data, uploaded documents, and procurement knowledge.';
         params.onStatus?.('Thinking…');
-        stream = (await ai.interactions.create(createArgs as any)) as unknown as AsyncIterable<any>;
+        try {
+          stream = (await ai.interactions.create(createArgs as any)) as unknown as AsyncIterable<any>;
+          searchUnavailableUntil = Date.now() + SEARCH_UNAVAILABLE_COOLDOWN_MS;
+          searchFallbackNote = searchFallbackNoteForAttempt;
+        } catch (retryErr) {
+          const retryStatus = getHttpStatus(retryErr);
+          const retryDetail = await extractErrorDetails(retryErr);
+          throw Object.assign(new Error(retryDetail), { status: retryStatus, nonSearchAlreadyTried: true });
+        }
       } else if (/max_output_tokens|generation_config|INVALID_ARGUMENT/i.test(detailed)) {
         console.warn('[BidMitra] Retrying stream without generation_config override:', detailed.slice(0, 220));
         delete createArgs['generation_config'];
         stream = (await ai.interactions.create(createArgs as any)) as unknown as AsyncIterable<any>;
       } else {
-        throw new Error(detailed);
+        throw err instanceof Error ? Object.assign(new Error(detailed), { status }) : new Error(detailed);
       }
     }
 
@@ -435,6 +488,11 @@ export async function streamBidMitraResponse(
     };
   };
 
+  if (requestedSearch && !useSearch) {
+    searchFallbackNote =
+      '\n\n> **Note:** Live Google Search grounding is currently unavailable on this API key/quota, so this answer uses your verified catalog tender data, uploaded documents, and procurement knowledge.';
+  }
+
   let finalResult: { text: string; model: string; sources: BidMitraSource[]; finishStatus?: string };
   try {
     finalResult = await runInteractionStream(model, useSearch);
@@ -442,21 +500,30 @@ export async function streamBidMitraResponse(
     if (params.signal?.aborted) {
       return { text: '', model, sources: [], incomplete: true, incompleteReason: 'Generation stopped.' };
     }
+    const status = getHttpStatus(err);
+    const nonSearchAlreadyTried = Boolean((err as { nonSearchAlreadyTried?: boolean } | null)?.nonSearchAlreadyTried);
     const detailed = await extractErrorDetails(err);
     const isTransientOrQuota = /high demand|503|UNAVAILABLE|overloaded|try again later|429|rate limit|quota|resource_exhausted|too_many_requests/i.test(detailed);
-    if (isTransientOrQuota && (model !== GEMINI_FLASH_LITE_MODEL || useSearch)) {
-      console.warn(`[BidMitra] ${model} rate-limited or busy, retrying with ${GEMINI_FLASH_LITE_MODEL} without search`);
+    const canRetryWithoutSearch = useSearch && !nonSearchAlreadyTried && isSearchFallbackEligible(detailed, status);
+    if (!nonSearchAlreadyTried && ((isTransientOrQuota && (model !== GEMINI_FLASH_LITE_MODEL || useSearch)) || canRetryWithoutSearch)) {
+      console.warn(`[BidMitra] ${model} retrying with ${GEMINI_FLASH_LITE_MODEL} without search:`, detailed.slice(0, 220));
       params.onReset?.();
       try {
         finalResult = await runInteractionStream(GEMINI_FLASH_LITE_MODEL, false);
+        if (useSearch) {
+          searchUnavailableUntil = Date.now() + SEARCH_UNAVAILABLE_COOLDOWN_MS;
+          searchFallbackNote =
+            '\n\n> **Note:** Live Google Search grounding is currently unavailable on this API key/quota, so this answer uses your verified catalog tender data, uploaded documents, and procurement knowledge.';
+        }
       } catch (fallbackErr) {
+        const fbStatus = getHttpStatus(fallbackErr);
         const fbDetail = await extractErrorDetails(fallbackErr);
         console.error('[BidMitra] Gemini fallback error:', fbDetail);
-        throw new Error(formatGeminiError(fbDetail));
+        throw new Error(formatGeminiError(Object.assign(new Error(fbDetail), { status: fbStatus })));
       }
     } else {
       console.error('[BidMitra] Gemini stream error:', detailed);
-      throw new Error(formatGeminiError(detailed));
+      throw new Error(formatGeminiError(Object.assign(new Error(detailed), { status })));
     }
   }
 
