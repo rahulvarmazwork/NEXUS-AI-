@@ -1,0 +1,8 @@
+{
+  "name": "NEXUS AI",
+  "description": "NEXUS AI connects government procurement tenders, supplier networks, and BidMitra AI copilot document analysis into one intelligence platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
