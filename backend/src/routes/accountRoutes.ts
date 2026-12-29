@@ -98,10 +98,17 @@ export function mountAccountRoutes(app: express.Express) {
     res.json({ user: sanitizeUser(updated) });
   });
 
-  app.get('/api/account/photo/:fileName', (req, res) => {
+  app.get('/api/account/photo/:fileName', requireAuth, (req: AuthedRequest, res) => {
     const fileName = String(req.params['fileName'] || '');
     if (!/^[a-zA-Z0-9_.-]+\.(png|jpg|jpeg|webp)$/i.test(fileName)) {
       res.status(400).json({ error: 'Invalid photo filename.' });
+      return;
+    }
+    const isAdmin = req.authUser!.role === 'administrator';
+    const expectedPrefix = `${req.authUser!.id}_`;
+    const isOwner = fileName.startsWith(expectedPrefix) || req.authUser!.photoUrl.endsWith(`/${fileName}`);
+    if (!isAdmin && !isOwner) {
+      res.status(403).json({ error: 'You do not have permission to view this photo.' });
       return;
     }
     try {
@@ -111,6 +118,7 @@ export function mountAccountRoutes(app: express.Express) {
         return;
       }
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=300');
       res.sendFile(target);
     } catch {
       res.status(400).json({ error: 'Invalid photo path.' });

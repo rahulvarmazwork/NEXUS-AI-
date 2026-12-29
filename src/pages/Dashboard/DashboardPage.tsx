@@ -45,6 +45,7 @@ import {
   RiskIndicatorBar,
   usePrefersReducedMotion,
 } from '../../components/common/MotionPrimitives';
+import { LiveAgentActivitySection } from '../../components/dashboard/LiveAgentActivitySection';
 import type { PipelineStage } from '../../types';
 
 const PIPELINE_LABELS: Record<PipelineStage, string> = {
@@ -141,34 +142,42 @@ export function DashboardPage() {
     [projects]
   );
 
-  // 1. Tender publication trend (grouped by month from dataset + baseline)
+  // 1. Tender publication counts strictly from real catalog records (no synthetic offsets)
   const publicationTrendData = useMemo(() => {
-    const monthNames = ['Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    const counts = new Map<string, number>();
+    const counts = new Map<string, { label: string; sortKey: string; published: number }>();
     tenders.forEach((t) => {
       const d = new Date(t.publishedAt);
-      if (!Number.isNaN(d.getTime())) {
-        const m = d.toLocaleString('en-US', { month: 'short' });
-        counts.set(m, (counts.get(m) || 0) + 1);
-      }
+      if (Number.isNaN(d.getTime())) return;
+      const sortKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      const label = d.toLocaleString('en-US', { month: 'short', year: '2-digit' });
+      const cur = counts.get(sortKey);
+      counts.set(sortKey, { label, sortKey, published: (cur?.published || 0) + 1 });
     });
-    return monthNames.map((m, i) => ({
-      month: m,
-      published: (counts.get(m) || 0) + [6, 9, 8, 12, 11, 14][i],
-    }));
+    return Array.from(counts.values())
+      .sort((a, b) => a.sortKey.localeCompare(b.sortKey))
+      .map(({ label, published }) => ({ month: label, published }));
   }, [tenders]);
 
-  // 2. Contract award trend (value Cr)
+  // 2. Disclosed contract awards strictly from real confirmed exposure & awarded tender records
   const awardTrendData = useMemo(() => {
-    return [
-      { month: 'Jul', valueCr: 420 },
-      { month: 'Aug', valueCr: 680 },
-      { month: 'Sep', valueCr: 590 },
-      { month: 'Oct', valueCr: 940 },
-      { month: 'Nov', valueCr: 810 },
-      { month: 'Dec', valueCr: Math.max(1050, Math.round(totalDisclosedAwardValue * 0.4)) },
-    ];
-  }, [totalDisclosedAwardValue]);
+    const rows: Array<{ sortKey: string; month: string; valueCr: number }> = [];
+    const byMonth = new Map<string, { label: string; valueCr: number }>();
+    const add = (iso: string | undefined, valueCr: number | null | undefined) => {
+      if (!iso || !valueCr || valueCr <= 0) return;
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return;
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      const label = d.toLocaleString('en-US', { month: 'short', year: '2-digit' });
+      const cur = byMonth.get(key);
+      byMonth.set(key, { label, valueCr: (cur?.valueCr || 0) + Math.round(valueCr) });
+    };
+    tenders.forEach((t) => add(t.awardedAt || t.publishedAt, t.awardedValueCr));
+    if (byMonth.size === 0) {
+      confirmedAwardsList.forEach((e) => add(e.evidence.publishedAt, e.statedValueCr));
+    }
+    byMonth.forEach((val, sortKey) => rows.push({ sortKey, month: val.label, valueCr: val.valueCr }));
+    return rows.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+  }, [tenders, confirmedAwardsList]);
 
   // 3. Top government departments by tracked value
   const topDepartmentsData = useMemo(() => {
@@ -315,7 +324,9 @@ export function DashboardPage() {
         }
       />
 
-      <DataNoticeBar text="Metrics and charts below combine the active demo dataset with real official portal references. Trend series are clearly marked illustrative where historical feeds are not connected." />
+      <DataNoticeBar text="Every KPI and chart below uses only real records stored in this app — live SQLite workspace activity and the indexed tender catalog snapshot (zero synthetic chart offsets)." />
+
+      <LiveAgentActivitySection />
 
       {/* 6 Primary Executive Metric Cards (shown on Overview / Investor view) */}
       {role === 'investor' && (
@@ -380,46 +391,52 @@ export function DashboardPage() {
 
           {/* 6 Readable Analytics Charts */}
           <RevealSection className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-            {/* 1. Tender Publication Trends */}
-            <section className="bg-white border border-[#E3EAE6] rounded-2xl p-5 flex flex-col nx-card">
+            {/* 1. Tender Publication by Month */}
+            <section className="bg-[var(--bg-card)] border border-[var(--border-primary)] rounded-2xl p-5 flex flex-col nx-card">
               <div className="flex items-center justify-between gap-3 mb-4">
                 <div>
-                  <h2 className="text-base font-semibold text-[#14213D]">Tender Publication Trends</h2>
-                  <p className="text-xs text-[#64748B]">Monthly notice volume · Illustrative trend series</p>
+                  <h2 className="text-base font-semibold text-[var(--text-primary)]">Tenders Published by Month</h2>
+                  <p className="text-xs text-[var(--text-secondary)]">Exact count from indexed tender publication dates</p>
                 </div>
                 <button
                   type="button"
                   onClick={() => navigate('/tenders')}
-                  className="text-xs font-semibold text-[#0F5C45] hover:underline cursor-pointer whitespace-nowrap"
+                  className="text-xs font-semibold text-[var(--brand-primary)] hover:underline cursor-pointer whitespace-nowrap"
                 >
                   Explore tenders
                 </button>
               </div>
               <div className="h-60 w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={publicationTrendData} margin={{ top: 8, right: 12, left: -12, bottom: 0 }}>
-                    <defs>
-                      <linearGradient id="dashEmeraldGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor={chartPrimary} stopOpacity={0.28} />
-                        <stop offset="95%" stopColor={chartPrimary} stopOpacity={0.02} />
-                      </linearGradient>
-                    </defs>
-                    <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} vertical={false} />
-                    <XAxis dataKey="month" tick={{ fontSize: 12, fill: tickFill }} axisLine={{ stroke: gridStroke }} tickLine={false} />
-                    <YAxis tick={{ fontSize: 12, fill: tickFill }} axisLine={false} tickLine={false} />
-                    <Tooltip contentStyle={tooltipStyle} />
-                    <Area type="monotone" dataKey="published" name="Tenders Published" stroke={chartPrimary} strokeWidth={2.5} fill="url(#dashEmeraldGrad)" {...chartAnimProps} />
-                  </AreaChart>
-                </ResponsiveContainer>
+                {publicationTrendData.length === 0 ? (
+                  <div className="h-full flex items-center justify-center text-xs text-[var(--text-secondary)]">
+                    No tender publication dates available.
+                  </div>
+                ) : (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <AreaChart data={publicationTrendData} margin={{ top: 8, right: 12, left: -12, bottom: 0 }}>
+                      <defs>
+                        <linearGradient id="dashEmeraldGrad" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="5%" stopColor={chartPrimary} stopOpacity={0.28} />
+                          <stop offset="95%" stopColor={chartPrimary} stopOpacity={0.02} />
+                        </linearGradient>
+                      </defs>
+                      <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} vertical={false} />
+                      <XAxis dataKey="month" tick={{ fontSize: 12, fill: tickFill }} axisLine={{ stroke: gridStroke }} tickLine={false} />
+                      <YAxis allowDecimals={false} tick={{ fontSize: 12, fill: tickFill }} axisLine={false} tickLine={false} />
+                      <Tooltip contentStyle={tooltipStyle} />
+                      <Area type="monotone" dataKey="published" name="Tenders Published" stroke={chartPrimary} strokeWidth={2.5} fill="url(#dashEmeraldGrad)" {...chartAnimProps} />
+                    </AreaChart>
+                  </ResponsiveContainer>
+                )}
               </div>
             </section>
 
-            {/* 2. Contract Award Trends */}
+            {/* 2. Disclosed Contract Awards */}
             <section className="bg-[var(--bg-card)] border border-[var(--border-primary)] rounded-2xl p-5 flex flex-col nx-card">
               <div className="flex items-center justify-between gap-3 mb-4">
                 <div>
-                  <h2 className="text-base font-semibold text-[var(--text-primary)]">Contract Award Trends</h2>
-                  <p className="text-xs text-[var(--text-secondary)]">₹ Crore disclosed monthly · Illustrative trend series</p>
+                  <h2 className="text-base font-semibold text-[var(--text-primary)]">Disclosed Contract Awards</h2>
+                  <p className="text-xs text-[var(--text-secondary)]">₹ Crore from confirmed award records only</p>
                 </div>
                 <button
                   type="button"
@@ -430,15 +447,31 @@ export function DashboardPage() {
                 </button>
               </div>
               <div className="h-60 w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={awardTrendData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} vertical={false} />
-                    <XAxis dataKey="month" tick={{ fontSize: 12, fill: tickFill }} axisLine={{ stroke: gridStroke }} tickLine={false} />
-                    <YAxis tick={{ fontSize: 12, fill: tickFill }} axisLine={false} tickLine={false} tickFormatter={(v) => `₹${v}`} />
-                    <Tooltip formatter={(val: unknown) => [formatCrore(Number(val)), 'Award Value']} contentStyle={tooltipStyle} />
-                    <Line type="monotone" dataKey="valueCr" stroke={chartSecondary} strokeWidth={2.8} dot={{ r: 4, fill: chartSecondary, strokeWidth: 2, stroke: dotBorder }} activeDot={{ r: 6, fill: chartPrimary }} {...chartAnimProps} />
-                  </LineChart>
-                </ResponsiveContainer>
+                {awardTrendData.length === 0 ? (
+                  <div className="h-full flex items-center justify-center text-xs text-[var(--text-secondary)]">
+                    No disclosed award values recorded yet.
+                  </div>
+                ) : awardTrendData.length === 1 ? (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={awardTrendData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} vertical={false} />
+                      <XAxis dataKey="month" tick={{ fontSize: 12, fill: tickFill }} axisLine={{ stroke: gridStroke }} tickLine={false} />
+                      <YAxis tick={{ fontSize: 12, fill: tickFill }} axisLine={false} tickLine={false} tickFormatter={(v) => `₹${v}`} />
+                      <Tooltip formatter={(val: unknown) => [formatCrore(Number(val)), 'Award Value']} contentStyle={tooltipStyle} />
+                      <Bar dataKey="valueCr" name="Award Value" fill={chartSecondary} radius={[6, 6, 0, 0]} maxBarSize={56} {...chartAnimProps} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                ) : (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <LineChart data={awardTrendData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} vertical={false} />
+                      <XAxis dataKey="month" tick={{ fontSize: 12, fill: tickFill }} axisLine={{ stroke: gridStroke }} tickLine={false} />
+                      <YAxis tick={{ fontSize: 12, fill: tickFill }} axisLine={false} tickLine={false} tickFormatter={(v) => `₹${v}`} />
+                      <Tooltip formatter={(val: unknown) => [formatCrore(Number(val)), 'Award Value']} contentStyle={tooltipStyle} />
+                      <Line type="monotone" dataKey="valueCr" stroke={chartSecondary} strokeWidth={2.8} dot={{ r: 4, fill: chartSecondary, strokeWidth: 2, stroke: dotBorder }} activeDot={{ r: 6, fill: chartPrimary }} {...chartAnimProps} />
+                    </LineChart>
+                  </ResponsiveContainer>
+                )}
               </div>
             </section>
 

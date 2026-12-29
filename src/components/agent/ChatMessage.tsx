@@ -9,6 +9,7 @@ import {
   ExternalLink,
   FileDown,
   FileText,
+  Globe,
   RotateCcw,
   Share2,
   ThumbsDown,
@@ -17,6 +18,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import type { AgentMessage, MessageFeedbackRating } from '../../../shared/types/agent';
+import { ExecutionPlanCard, extractPlanFromStepEvents } from './ExecutionPlanCard';
 import { MarkdownMessage } from './MarkdownMessage';
 
 function formatMessageTimestamp(iso?: string): string {
@@ -150,6 +152,7 @@ export function ChatMessage({
   const fullTime = formatFullTimestamp(message.createdAt);
   const isIncomplete =
     message.executionStatus === 'partial' || message.executionStatus === 'interrupted';
+  const savedPlan = !isUser ? extractPlanFromStepEvents(message.stepEvents || []) : null;
 
   if (isUser) {
     return (
@@ -195,6 +198,8 @@ export function ChatMessage({
             )}
           </div>
 
+          {savedPlan && <ExecutionPlanCard plan={savedPlan} defaultOpen={false} />}
+
           <div className="bg-[var(--brand-soft)] border border-[var(--brand-soft-border)] rounded-2xl p-4 sm:p-5 shadow-[var(--shadow-card)]">
             <MarkdownMessage content={message.content} idPrefix={message.id} />
           </div>
@@ -236,6 +241,38 @@ export function ChatMessage({
                 {message.citations.map((cit, idx) => {
                   const key = `${cit.evidenceId}-${idx}`;
                   const isOpen = openEvidenceKey === key;
+                  const webUrl = (cit as { url?: string }).url;
+                  const isWebLink = Boolean(webUrl && /^https?:\/\//i.test(webUrl));
+                  if (isWebLink && webUrl) {
+                    let domain = '';
+                    try {
+                      domain = new URL(webUrl).hostname.replace(/^www\./, '');
+                    } catch {
+                      domain = webUrl;
+                    }
+                    return (
+                      <a
+                        key={key}
+                        href={webUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="group rounded-xl border border-[var(--border-primary)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] hover:border-[var(--brand-primary)] px-3.5 py-2.5 flex items-center justify-between gap-2.5 sp-transition shadow-[var(--shadow-card)]"
+                      >
+                        <div className="min-w-0 flex items-center gap-2.5">
+                          <Globe className="w-3.5 h-3.5 text-[var(--brand-primary)] shrink-0" />
+                          <div className="min-w-0">
+                            <div className="text-[12.5px] font-medium text-[var(--text-primary)] truncate">
+                              {cit.label}
+                            </div>
+                            <div className="text-[11px] font-mono text-[var(--text-secondary)] truncate">
+                              {domain}
+                            </div>
+                          </div>
+                        </div>
+                        <ExternalLink className="w-3.5 h-3.5 text-[var(--text-secondary)] group-hover:text-[var(--brand-primary)] shrink-0 sp-transition" />
+                      </a>
+                    );
+                  }
                   return (
                     <div
                       key={key}

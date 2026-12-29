@@ -19,13 +19,25 @@ async function agentRequest<T>(path: string, init: RequestInit = {}) {
   }
   headers.set('X-Requested-With', 'NEXUS-AI');
 
-  const resp = await fetch(apiUrl(path), {
-    ...init,
-    credentials: 'include',
-    headers,
-  });
+  try {
+    const resp = await fetch(apiUrl(path), {
+      ...init,
+      credentials: 'include',
+      headers,
+    });
 
-  return readApiJson<T>(resp);
+    return readApiJson<T>(resp);
+  } catch (err) {
+    if (init.signal?.aborted || (err as { name?: string })?.name === 'AbortError') {
+      return { ok: false as const, data: null, isHtmlFallback: false, error: 'Request cancelled' };
+    }
+    return {
+      ok: false as const,
+      data: null,
+      isHtmlFallback: false,
+      error: err instanceof Error ? err.message : 'Network error.',
+    };
+  }
 }
 
 export async function startInvestigationApi(
@@ -318,15 +330,62 @@ export async function getAgentProviderStatusApi(fresh = false) {
   );
 }
 
+export interface AgentDashboardStats {
+  totals: {
+    sessions: number;
+    userMessages: number;
+    assistantMessages: number;
+    documentsUploaded: number;
+    documentPagesRead: number;
+    webSourcesCited: number;
+    planningRuns: number;
+  };
+  dailyActivity: Array<{
+    day: string;
+    userMessages: number;
+    assistantMessages: number;
+  }>;
+  modeBreakdown: Array<{
+    mode: string;
+    count: number;
+  }>;
+  statusBreakdown: Array<{
+    status: string;
+    count: number;
+  }>;
+  asOf: string;
+}
+
+export async function getAgentDashboardStatsApi() {
+  return agentRequest<{ stats: AgentDashboardStats }>('/api/agent/dashboard-stats', {
+    method: 'GET',
+  });
+}
+
+export interface AgentPlanStep {
+  id: string;
+  phase: 'goal' | 'plan' | 'tools' | 'check' | 'report';
+  label: string;
+  status: 'pending' | 'running' | 'completed' | 'skipped' | 'failed';
+  detail?: string;
+}
+
+export interface AgentPlanState {
+  goal: string;
+  steps: AgentPlanStep[];
+}
+
 export interface BidMitraStreamCallbacks {
   onThread?: (data: { threadId: string; userMessageId: string }) => void;
   onStatus?: (label: string) => void;
+  onPlan?: (plan: AgentPlanState) => void;
   onDelta?: (text: string) => void;
   onReset?: () => void;
   onDone?: (data: {
     report: AgentFullReport;
     model: string;
     sources: Array<{ url: string; title: string }>;
+    plan?: AgentPlanState | null;
     incomplete?: boolean;
     incompleteReason?: string;
     executionStatus?: 'completed' | 'partial' | 'interrupted';
@@ -347,16 +406,23 @@ export async function streamBidMitraChatApi(
   callbacks: BidMitraStreamCallbacks,
   signal?: AbortSignal
 ): Promise<void> {
-  const resp = await fetch(apiUrl('/api/agent/bidmitra/stream'), {
-    method: 'POST',
-    credentials: 'include',
-    signal,
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Requested-With': 'NEXUS-AI',
-    },
-    body: JSON.stringify(params),
-  });
+  let resp: Response;
+  try {
+    resp = await fetch(apiUrl('/api/agent/bidmitra/stream'), {
+      method: 'POST',
+      credentials: 'include',
+      signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'NEXUS-AI',
+      },
+      body: JSON.stringify(params),
+    });
+  } catch (err) {
+    if (signal?.aborted || (err as { name?: string })?.name === 'AbortError') return;
+    callbacks.onError?.(err instanceof Error ? err.message : 'Unable to connect to stream.');
+    return;
+  }
 
   if (!resp.ok) {
     let errText = `Request failed (HTTP ${resp.status}).`;
@@ -395,6 +461,7 @@ export async function streamBidMitraChatApi(
       const payload = JSON.parse(dataRaw);
       if (eventName === 'thread') callbacks.onThread?.(payload);
       else if (eventName === 'status') callbacks.onStatus?.(payload.label || 'Thinking…');
+      else if (eventName === 'plan') callbacks.onPlan?.(payload as AgentPlanState);
       else if (eventName === 'delta') callbacks.onDelta?.(payload.text || '');
       else if (eventName === 'reset') callbacks.onReset?.();
       else if (eventName === 'done') callbacks.onDone?.(payload);
@@ -417,7 +484,7 @@ export async function streamBidMitraChatApi(
     }
     if (buffer.trim()) dispatchFrame(buffer);
   } catch (err) {
-    if (signal?.aborted) return;
+    if (signal?.aborted || (err as { name?: string })?.name === 'AbortError') return;
     callbacks.onError?.(err instanceof Error ? err.message : 'Stream interrupted.');
   }
 }

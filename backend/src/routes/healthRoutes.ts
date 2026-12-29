@@ -1,5 +1,6 @@
 import type express from 'express';
 import { resolveAiProviderStatus } from '../../../ai-engine/llm/providerConfig.ts';
+import { requireAuth } from '../middleware/authMiddleware.ts';
 
 export function mountHealthRoutes(app: express.Express) {
   app.get('/api/v1/health', async (_req, res) => {
@@ -8,16 +9,11 @@ export function mountHealthRoutes(app: express.Express) {
       status: 'ok',
       service: 'nexus-ai-api',
       zeroCostMode: provider.zeroCost,
-      paidCloudAiAllowed: provider.paidCloudAiAllowed,
-      aiProvider: provider.activeMode === 'ollama' ? `ollama (${provider.model})` : provider.activeMode,
-      aiProviderStatus: provider.statusCode,
-      ollamaReachable: provider.ollamaReachable,
-      databaseMode: process.env.PGHOST || process.env.DATABASE_URL ? 'postgresql-configured' : 'local-sqlite-auth-db',
       as_of: new Date().toISOString(),
     });
   });
 
-  app.get('/api/v1/infra/status', async (_req, res) => {
+  app.get('/api/v1/infra/status', requireAuth, async (_req, res) => {
     const provider = await resolveAiProviderStatus();
     res.json({
       zero_cost_enforced: provider.zeroCost,

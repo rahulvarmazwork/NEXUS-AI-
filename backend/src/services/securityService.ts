@@ -317,9 +317,9 @@ export function validateAndScanDocument(fileName: string, buffer: Buffer): FileS
     const hasRiskyPdfAction = /\/(JavaScript|JS|Launch|EmbeddedFile|OpenAction)\b/.test(asLatin1);
     if (hasRiskyPdfAction) {
       return {
-        allowed: true,
-        scanStatus: 'flagged',
-        scanDetail: 'Heuristic scan flagged embedded PDF scripts/actions. Review cautiously before opening (use ClamAV for full AV scanning).',
+        allowed: false,
+        scanStatus: 'quarantined',
+        scanDetail: 'Blocked: embedded PDF scripts/actions (/JavaScript, /Launch, /EmbeddedFile, or /OpenAction) are not permitted.',
         detectedExt: '.pdf',
         detectedMime: 'application/pdf',
       };

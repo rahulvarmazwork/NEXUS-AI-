@@ -14,7 +14,20 @@ export function createApp(): express.Express {
   const app = express();
   app.set('trust proxy', 1);
   app.use(securityHeadersMiddleware);
-  app.use(express.json({ limit: '16mb' }));
+  const uploadJsonParser = express.json({ limit: '8mb' });
+  app.use(
+    [
+      '/api/agent/upload',
+      '/api/workspace/documents',
+      '/api/account/photo',
+      '/api/tenders/upload',
+      '/api/documents/upload',
+      '/api/v1/documents/analyze',
+      '/api/v1/assistant/query',
+    ],
+    uploadJsonParser
+  );
+  app.use(express.json({ limit: '1mb' }));
   app.use(cookieParser());
 
   mountAuthRoutes(app);

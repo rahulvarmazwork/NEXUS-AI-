@@ -1,5 +1,6 @@
 import type express from 'express';
-import { requireAuth, requireCsrfOrigin } from '../middleware/authMiddleware.ts';
+import { requireAuth, requireCsrfOrigin, type AuthedRequest } from '../middleware/authMiddleware.ts';
+import { checkRateLimit } from '../services/securityService.ts';
 import {
   analyzeMarketQuestion,
   analyzeTenderDocument,
@@ -8,8 +9,21 @@ import {
   summarizeCorporateNews,
 } from '../../../ai-engine/services/aiOrchestrator.ts';
 
+function enforceAiRateLimit(req: AuthedRequest, res: express.Response, scope: string): boolean {
+  const userId = req.authUser?.id || req.ip || 'anon';
+  const rl = checkRateLimit(`ai_v1_${scope}:${userId}`, 20, 10 * 60 * 1000);
+  if (!rl.allowed) {
+    res.status(429).json({
+      error: `Rate limit reached for ${scope}. Please wait ${rl.retryAfterSec} seconds before trying again.`,
+    });
+    return false;
+  }
+  return true;
+}
+
 export function mountAiRoutes(app: express.Express) {
-  app.post('/api/v1/documents/analyze', requireCsrfOrigin, requireAuth, async (req, res) => {
+  app.post('/api/v1/documents/analyze', requireCsrfOrigin, requireAuth, async (req: AuthedRequest, res) => {
+    if (!enforceAiRateLimit(req, res, 'documents_analyze')) return;
     try {
       const { documentText, pdfBase64, fileName } = req.body ?? {};
       if (!documentText?.trim() && !pdfBase64) {
@@ -42,7 +56,8 @@ export function mountAiRoutes(app: express.Express) {
     }
   });
 
-  app.post('/api/v1/assistant/query', requireCsrfOrigin, requireAuth, async (req, res) => {
+  app.post('/api/v1/assistant/query', requireCsrfOrigin, requireAuth, async (req: AuthedRequest, res) => {
+    if (!enforceAiRateLimit(req, res, 'assistant_query')) return;
     try {
       const { question, documentText, pdfBase64 } = req.body ?? {};
       if (!question?.trim()) {
@@ -74,7 +89,8 @@ export function mountAiRoutes(app: express.Express) {
     }
   });
 
-  app.post('/api/v1/eligibility/review', requireCsrfOrigin, requireAuth, async (req, res) => {
+  app.post('/api/v1/eligibility/review', requireCsrfOrigin, requireAuth, async (req: AuthedRequest, res) => {
+    if (!enforceAiRateLimit(req, res, 'eligibility_review')) return;
     try {
       const { tenderTitle, authority, profile, clauseResults } = req.body ?? {};
       if (!tenderTitle || !profile || !Array.isArray(clauseResults)) {
@@ -99,7 +115,8 @@ export function mountAiRoutes(app: express.Express) {
     }
   });
 
-  app.post('/api/v1/trader/ask', requireCsrfOrigin, requireAuth, async (req, res) => {
+  app.post('/api/v1/trader/ask', requireCsrfOrigin, requireAuth, async (req: AuthedRequest, res) => {
+    if (!enforceAiRateLimit(req, res, 'trader_ask')) return;
     try {
       const { question, primaryContext, compareContext } = req.body ?? {};
       if (!question?.trim() || !primaryContext) {
@@ -123,7 +140,8 @@ export function mountAiRoutes(app: express.Express) {
     }
   });
 
-  app.post('/api/v1/trader/news-summary', requireCsrfOrigin, requireAuth, async (req, res) => {
+  app.post('/api/v1/trader/news-summary', requireCsrfOrigin, requireAuth, async (req: AuthedRequest, res) => {
+    if (!enforceAiRateLimit(req, res, 'trader_news_summary')) return;
     try {
       const { headline, companyName, category, summary, source, timestamp, verification } = req.body ?? {};
       if (!headline || !companyName) {

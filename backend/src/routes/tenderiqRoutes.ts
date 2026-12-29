@@ -763,6 +763,11 @@ export function mountTenderIqRoutes(app: express.Express) {
   app.post('/api/ai/analyse', requireCsrfOrigin, requireAuth, async (req: AuthedRequest, res) => {
     const { prompt, tenderId, companyProfileId } = req.body ?? {};
     const userId = req.authUser!.id;
+    const rl = checkRateLimit(`ai_analyse:${userId}`, 20, 10 * 60 * 1000);
+    if (!rl.allowed) {
+      res.status(429).json({ error: `Rate limit reached. Please wait ${rl.retryAfterSec} seconds before trying again.` });
+      return;
+    }
     ensureDefaultCompanyProfiles(userId);
     const db = getDb();
 
@@ -792,6 +797,11 @@ export function mountTenderIqRoutes(app: express.Express) {
 
   app.post('/api/ai/eligibility', requireCsrfOrigin, requireAuth, (req: AuthedRequest, res) => {
     const userId = req.authUser!.id;
+    const rl = checkRateLimit(`ai_eligibility:${userId}`, 20, 10 * 60 * 1000);
+    if (!rl.allowed) {
+      res.status(429).json({ error: `Rate limit reached. Please wait ${rl.retryAfterSec} seconds before trying again.` });
+      return;
+    }
     ensureDefaultCompanyProfiles(userId);
     const db = getDb();
     const { tenderId, profileIds, documentId } = req.body ?? {};
@@ -825,6 +835,11 @@ export function mountTenderIqRoutes(app: express.Express) {
 
   app.post('/api/ai/risk-analysis', requireCsrfOrigin, requireAuth, (req: AuthedRequest, res) => {
     const userId = req.authUser!.id;
+    const rl = checkRateLimit(`ai_risk:${userId}`, 20, 10 * 60 * 1000);
+    if (!rl.allowed) {
+      res.status(429).json({ error: `Rate limit reached. Please wait ${rl.retryAfterSec} seconds before trying again.` });
+      return;
+    }
     ensureDefaultCompanyProfiles(userId);
     const db = getDb();
     const { tenderId, profileId, documentId } = req.body ?? {};
@@ -857,6 +872,11 @@ export function mountTenderIqRoutes(app: express.Express) {
 
   app.post('/api/ai/ask', requireCsrfOrigin, requireAuth, (req: AuthedRequest, res) => {
     const userId = req.authUser!.id;
+    const rl = checkRateLimit(`ai_ask:${userId}`, 30, 10 * 60 * 1000);
+    if (!rl.allowed) {
+      res.status(429).json({ error: `Rate limit reached. Please wait ${rl.retryAfterSec} seconds before trying again.` });
+      return;
+    }
     const { question, tenderId, documentId } = req.body ?? {};
     const q = String(question || '').trim();
     if (!q) {
@@ -1258,12 +1278,25 @@ export function mountTenderIqRoutes(app: express.Express) {
   <script>
     fetch('/api/openapi.json').then(r => r.json()).then(spec => {
       const root = document.getElementById('list');
-      root.innerHTML = '';
+      root.textContent = '';
       Object.entries(spec.paths).forEach(([p, methods]) => {
         Object.entries(methods).forEach(([m, meta]) => {
           const el = document.createElement('div');
           el.className = 'endpoint';
-          el.innerHTML = '<div><span class="method">' + m.toUpperCase() + '</span><span class="path">' + p + '</span></div><div class="desc">' + (meta.summary || '') + '</div>';
+          const left = document.createElement('div');
+          const methodSpan = document.createElement('span');
+          methodSpan.className = 'method';
+          methodSpan.textContent = m.toUpperCase();
+          const pathSpan = document.createElement('span');
+          pathSpan.className = 'path';
+          pathSpan.textContent = p;
+          left.appendChild(methodSpan);
+          left.appendChild(pathSpan);
+          const desc = document.createElement('div');
+          desc.className = 'desc';
+          desc.textContent = (meta && meta.summary) ? String(meta.summary) : '';
+          el.appendChild(left);
+          el.appendChild(desc);
           root.appendChild(el);
         });
       });

@@ -12,6 +12,7 @@ import type {
 import { useAuth } from '../../context/AuthContext';
 import { useNexus } from '../../context/NexusContext';
 import {
+  type AgentPlanState,
   type AgentProviderStatus,
   decideAgentApprovalApi,
   getAgentProviderStatusApi,
@@ -29,6 +30,7 @@ import {
 } from '../../services/agentService';
 import { AgentActivity } from '../../components/agent/AgentActivity';
 import { AnalysisSection } from '../../components/agent/AnalysisSection';
+import { ExecutionPlanCard } from '../../components/agent/ExecutionPlanCard';
 import { MarkdownMessage } from '../../components/agent/MarkdownMessage';
 import type { UploadedAttachmentItem } from '../../components/agent/AttachmentPreview';
 import { ChatComposer } from '../../components/agent/ChatComposer';
@@ -98,6 +100,7 @@ export function IntelligenceAgentPage({
   const [submitting, setSubmitting] = useState(false);
   const [streamingStatus, setStreamingStatus] = useState<string>('Thinking…');
   const [streamingText, setStreamingText] = useState<string>('');
+  const [streamingPlan, setStreamingPlan] = useState<AgentPlanState | null>(null);
   const [uploading, setUploading] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [liveEvents, setLiveEvents] = useState<AgentWorkflowEvent[]>([]);
@@ -165,9 +168,24 @@ export function IntelligenceAgentPage({
     return true;
   }, [user, demoLogin]);
 
+  const abortActiveStream = useCallback(() => {
+    const ctrl = abortRef.current;
+    abortRef.current = null;
+    if (!ctrl || ctrl.signal.aborted) return;
+    try {
+      ctrl.abort();
+    } catch {
+      // Ignore AbortError emitted synchronously by aborted signal listeners
+    }
+  }, []);
+
   const loadThread = useCallback(async (threadId: string) => {
+    abortActiveStream();
+    setStreamingText('');
+    setStreamingPlan(null);
     setLoadingReport(true);
     setErrorBanner(null);
+    lastRetryRef.current = null;
     try {
       const res = await getAgentReportApi(threadId);
       if (!res.ok) {
@@ -177,6 +195,7 @@ export function IntelligenceAgentPage({
       loadedThreadIdRef.current = threadId;
       setReport(res.data.report);
       setActiveThreadId(threadId);
+      setSelectedTenderId(res.data.report.investigation.tenderId || '');
       setAgentMode(res.data.report.investigation.agentMode || 'agent');
       setLiveEvents(res.data.report.events || []);
     } finally {
@@ -185,10 +204,11 @@ export function IntelligenceAgentPage({
   }, []);
 
   const resetToNewChat = useCallback(() => {
-    abortRef.current?.abort();
+    abortActiveStream();
     revokeAllObjectUrls();
     loadedThreadIdRef.current = null;
     setActiveThreadId(null);
+    setSelectedTenderId('');
     setReport(null);
     setLoadingReport(false);
     setLiveEvents([]);
@@ -196,6 +216,7 @@ export function IntelligenceAgentPage({
     setQueuedFiles([]);
     setComposerValue('');
     setStreamingText('');
+    setStreamingPlan(null);
     setStreamingStatus('Thinking…');
     setErrorBanner(null);
     lastRetryRef.current = null;
@@ -300,7 +321,7 @@ export function IntelligenceAgentPage({
             thread_id: threadId,
             fileName: file.name,
             fileBase64: b64,
-            reassess: true,
+            reassess: false,
           },
           (percent) => {
             setAttachments((prev) =>
@@ -354,13 +375,14 @@ export function IntelligenceAgentPage({
       const authed = await ensureAuthenticated();
       if (!authed) return;
 
-      abortRef.current?.abort();
+      abortActiveStream();
       const ctrl = new AbortController();
       abortRef.current = ctrl;
 
       userScrolledUpRef.current = false;
       setSubmitting(true);
       setStreamingText('');
+      setStreamingPlan(null);
       setStreamingStatus(
         queuedFiles.length > 0
           ? 'Reading tender…'
@@ -511,10 +533,12 @@ export function IntelligenceAgentPage({
               }
             },
             onStatus: (label) => setStreamingStatus(label),
+            onPlan: (plan) => setStreamingPlan(plan),
             onDelta: (chunk) => setStreamingText((prev) => prev + chunk),
             onReset: () => setStreamingText(''),
             onDone: ({ report: doneReport, incomplete, incompleteReason, providerStatus: nextStatus }) => {
               setStreamingText('');
+              setStreamingPlan(null);
               setReport(doneReport);
               setLiveEvents(doneReport.events || []);
               if (nextStatus) setProviderStatus(nextStatus);
@@ -534,16 +558,24 @@ export function IntelligenceAgentPage({
             },
             onError: (errMsg, nextStatus) => {
               setStreamingText('');
+              setStreamingPlan(null);
               if (nextStatus) setProviderStatus(nextStatus);
               setErrorBanner(errMsg);
             },
           },
           ctrl.signal
         );
+      } catch (err) {
+        if (!ctrl.signal.aborted && (err as { name?: string })?.name !== 'AbortError') {
+          setErrorBanner(err instanceof Error ? err.message : 'Unable to send message.');
+        }
       } finally {
-        setSubmitting(false);
-        setStreamingText('');
-        abortRef.current = null;
+        if (abortRef.current === ctrl) {
+          setSubmitting(false);
+          setStreamingText('');
+          setStreamingPlan(null);
+          abortRef.current = null;
+        }
       }
     },
     [
@@ -554,6 +586,7 @@ export function IntelligenceAgentPage({
       navigate,
       queuedFiles,
       uploadFileToThread,
+      abortActiveStream,
     ]
   );
 
@@ -576,13 +609,14 @@ export function IntelligenceAgentPage({
       const authed = await ensureAuthenticated();
       if (!authed) return;
 
-      abortRef.current?.abort();
+      abortActiveStream();
       const ctrl = new AbortController();
       abortRef.current = ctrl;
 
       userScrolledUpRef.current = false;
       setSubmitting(true);
       setStreamingText('');
+      setStreamingPlan(null);
       setStreamingStatus(
         report?.documents && report.documents.length > 0
           ? 'Reading tender…'
@@ -632,10 +666,12 @@ export function IntelligenceAgentPage({
           },
           {
             onStatus: (label) => setStreamingStatus(label),
+            onPlan: (plan) => setStreamingPlan(plan),
             onDelta: (chunk) => setStreamingText((prev) => prev + chunk),
             onReset: () => setStreamingText(''),
             onDone: ({ report: doneReport, incomplete, incompleteReason, providerStatus: nextStatus }) => {
               setStreamingText('');
+              setStreamingPlan(null);
               setReport(doneReport);
               setLiveEvents(doneReport.events || []);
               if (nextStatus) setProviderStatus(nextStatus);
@@ -651,6 +687,7 @@ export function IntelligenceAgentPage({
             },
             onError: (errMsg, nextStatus) => {
               setStreamingText('');
+              setStreamingPlan(null);
               if (nextStatus) setProviderStatus(nextStatus);
               if (!options?.regenerate) {
                 setReport((prev) =>
@@ -664,13 +701,20 @@ export function IntelligenceAgentPage({
           },
           ctrl.signal
         );
+      } catch (err) {
+        if (!ctrl.signal.aborted && (err as { name?: string })?.name !== 'AbortError') {
+          setErrorBanner(err instanceof Error ? err.message : 'Unable to send message.');
+        }
       } finally {
-        setSubmitting(false);
-        setStreamingText('');
-        abortRef.current = null;
+        if (abortRef.current === ctrl) {
+          setSubmitting(false);
+          setStreamingText('');
+          setStreamingPlan(null);
+          abortRef.current = null;
+        }
       }
     },
-    [activeThreadId, ensureAuthenticated, agentMode, report?.documents]
+    [activeThreadId, ensureAuthenticated, agentMode, report?.documents, abortActiveStream]
   );
 
   const handleComposerSubmit = () => {
@@ -688,8 +732,10 @@ export function IntelligenceAgentPage({
 
   const handleStop = () => {
     const hadPartial = streamingText.trim().length > 0;
-    abortRef.current?.abort();
+    abortActiveStream();
     setSubmitting(false);
+    setStreamingText('');
+    setStreamingPlan(null);
     if (hadPartial) {
       setErrorBanner('Response generation was stopped before completion. Click Retry or Regenerate for a full answer.');
     }
@@ -992,6 +1038,9 @@ export function IntelligenceAgentPage({
                           <span className="font-semibold text-[var(--text-primary)]">BidMitra</span>
                           <span>· {streamingStatus}</span>
                         </div>
+                        {streamingPlan && (
+                          <ExecutionPlanCard plan={streamingPlan} defaultOpen isLive />
+                        )}
                         {streamingText ? (
                           <div className="rounded-2xl bg-[var(--brand-soft)] text-[var(--text-body)] border border-[var(--brand-soft-border)] p-4 sm:p-5 shadow-sm">
                             <MarkdownMessage content={streamingText} idPrefix="streaming" />

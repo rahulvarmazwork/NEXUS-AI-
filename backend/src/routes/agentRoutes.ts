@@ -13,7 +13,7 @@ import {
   validateAndScanDocument,
 } from '../services/securityService.ts';
 import { getClientIp, safeJsonParse } from '../services/sessionService.ts';
-import { parseUploadedDocumentBuffer } from '../../../ai-engine/agent/documentParser.ts';
+import { parseUploadedDocumentBuffer, selectRelevantDocumentPages } from '../../../ai-engine/agent/documentParser.ts';
 import {
   continueInvestigationChat,
   deleteInvestigationForUser,
@@ -32,11 +32,24 @@ import {
   retrieveCitedEvidence,
 } from '../../../ai-engine/agent/domainEngines.ts';
 import {
+  BIDMITRA_SYSTEM_INSTRUCTION,
+  type BidMitraDocumentInput,
   INSUFFICIENT_WIN_PROBABILITY_DISCLOSURE,
   streamBidMitraResponse,
   ZERO_DOCS_DISCLOSURE,
 } from '../../../ai-engine/llm/geminiClient.ts';
+import { streamOllamaChat } from '../../../ai-engine/llm/ollamaClient.ts';
 import { resolveAiProviderStatus } from '../../../ai-engine/llm/providerConfig.ts';
+import {
+  runPlanningWorkflow,
+  shouldUsePlanningMode,
+  type PlanStepItem,
+} from '../../../ai-engine/agent/planningMode.ts';
+import {
+  formatSearchContextForPrompt,
+  searchWebFree,
+  shouldRunWebSearch,
+} from '../../../ai-engine/tools/webSearch.ts';
 import { AGENT_TENDER_CATALOG } from '../../../shared/data/tenderCatalog.ts';
 import {
   calculateEmdAndFinancials,
@@ -184,6 +197,113 @@ export function mountAgentRoutes(app: express.Express) {
     }
   });
 
+  // Stage 5: Real SQLite dashboard metrics strictly scoped to the authenticated user
+  app.get('/api/agent/dashboard-stats', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const userId = req.authUser!.id;
+      const db = getDb();
+
+      const invCountRow = db
+        .prepare(`SELECT COUNT(*) AS cnt FROM agent_investigations WHERE user_id = ?`)
+        .get(userId) as { cnt: number } | undefined;
+
+      const msgCounts = db
+        .prepare(
+          `SELECT
+             SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS user_cnt,
+             SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) AS assistant_cnt,
+             SUM(CASE WHEN role = 'assistant' AND step_events_json LIKE '%"plan_goal"%' THEN 1 ELSE 0 END) AS plan_cnt
+           FROM agent_messages
+           WHERE user_id = ?`
+        )
+        .get(userId) as { user_cnt: number | null; assistant_cnt: number | null; plan_cnt: number | null } | undefined;
+
+      const docCounts = db
+        .prepare(
+          `SELECT COUNT(*) AS doc_cnt, COALESCE(SUM(page_count), 0) AS page_cnt
+           FROM agent_documents
+           WHERE user_id = ?`
+        )
+        .get(userId) as { doc_cnt: number; page_cnt: number } | undefined;
+
+      const webCountRow = db
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM agent_evidence
+           WHERE user_id = ? AND source_name = 'Live Web Search'`
+        )
+        .get(userId) as { cnt: number } | undefined;
+
+      const dailyRows = db
+        .prepare(
+          `SELECT
+             substr(created_at, 1, 10) AS day,
+             SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS user_messages,
+             SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) AS assistant_messages
+           FROM agent_messages
+           WHERE user_id = ?
+           GROUP BY substr(created_at, 1, 10)
+           ORDER BY day DESC
+           LIMIT 14`
+        )
+        .all(userId) as Array<{ day: string; user_messages: number; assistant_messages: number }>;
+
+      const modeRows = db
+        .prepare(
+          `SELECT COALESCE(agent_mode, 'agent') AS mode, COUNT(*) AS cnt
+           FROM agent_investigations
+           WHERE user_id = ?
+           GROUP BY COALESCE(agent_mode, 'agent')
+           ORDER BY cnt DESC`
+        )
+        .all(userId) as Array<{ mode: string; cnt: number }>;
+
+      const statusRows = db
+        .prepare(
+          `SELECT COALESCE(execution_status, 'completed') AS status, COUNT(*) AS cnt
+           FROM agent_messages
+           WHERE user_id = ? AND role = 'assistant'
+           GROUP BY COALESCE(execution_status, 'completed')
+           ORDER BY cnt DESC`
+        )
+        .all(userId) as Array<{ status: string; cnt: number }>;
+
+      res.json({
+        stats: {
+          totals: {
+            sessions: Number(invCountRow?.cnt || 0),
+            userMessages: Number(msgCounts?.user_cnt || 0),
+            assistantMessages: Number(msgCounts?.assistant_cnt || 0),
+            documentsUploaded: Number(docCounts?.doc_cnt || 0),
+            documentPagesRead: Number(docCounts?.page_cnt || 0),
+            webSourcesCited: Number(webCountRow?.cnt || 0),
+            planningRuns: Number(msgCounts?.plan_cnt || 0),
+          },
+          dailyActivity: dailyRows
+            .reverse()
+            .map((r) => ({
+              day: r.day,
+              userMessages: Number(r.user_messages || 0),
+              assistantMessages: Number(r.assistant_messages || 0),
+            })),
+          modeBreakdown: modeRows.map((r) => ({
+            mode: String(r.mode),
+            count: Number(r.cnt || 0),
+          })),
+          statusBreakdown: statusRows.map((r) => ({
+            status: String(r.status),
+            count: Number(r.cnt || 0),
+          })),
+          asOf: new Date().toISOString(),
+        },
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to load dashboard stats.',
+      });
+    }
+  });
+
   // Provider-aware SSE Streaming endpoint for BidMitra · NEXUS AI Copilot
   app.post('/api/agent/bidmitra/stream', requireCsrfOrigin, requireAuth, async (req: AuthedRequest, res) => {
     const rl = checkRateLimit(`bidmitra:${req.authUser!.id}`, 60, 10 * 60 * 1000);
@@ -290,84 +410,30 @@ export function mountAgentRoutes(app: express.Express) {
         return;
       }
 
-      // If AI_PROVIDER=ollama or local, NEVER call Gemini or emit Gemini auth errors.
-      if (providerStatus.configuredProvider !== 'gemini') {
-        const localStatusLabel =
-          providerStatus.activeMode === 'ollama'
-            ? `Running via Ollama (${providerStatus.model})…`
-            : 'Running local fallback engine…';
-        sendEvent('status', { label: localStatusLabel });
-
-        const localProfile: AgentCompanyProfile = {
-          companyId: existingProfile.companyId || 'cmp_primary',
-          legalName: existingProfile.legalName || '',
-          businessType: existingProfile.businessType || '',
-          state: existingProfile.state || '',
-          turnoverCr: existingProfile.turnoverCr ?? null,
-          yearsExperience: existingProfile.yearsExperience ?? null,
-          certifications: Array.isArray(existingProfile.certifications) ? existingProfile.certifications : [],
-          serviceCategories: Array.isArray(existingProfile.serviceCategories) ? existingProfile.serviceCategories : [],
-          gstRegistered: existingProfile.gstRegistered ?? null,
-          cinOrMsme: existingProfile.cinOrMsme || '',
-          pastSimilarWorksCount: existingProfile.pastSimilarWorksCount ?? null,
-          largestCompletedWorkCr: existingProfile.largestCompletedWorkCr ?? null,
-          availableEmdLakhs: existingProfile.availableEmdLakhs ?? null,
-          isMsme: existingProfile.isMsme ?? null,
-        };
-
-        const fullReport = await runSupervisorPipeline({
-          threadId,
-          userId,
-          companyId: localProfile.companyId || 'cmp_primary',
-          userMessage: messageText,
-          tenderId,
-          profile: localProfile,
-          agentMode: mode,
-          isReassessment: nlp.intent === 'reassessment',
-        });
-
-        const latestAssistant = [...fullReport.messages].reverse().find((m) => m.role === 'assistant');
-        const replyText = latestAssistant?.content || fullReport.executiveSummary || '';
-        const providerNote =
-          providerStatus.statusCode === 'ollama_unavailable_fallback'
-            ? `\n\n> **Provider:** Ollama server unavailable — generated via local fallback engine (no paid cloud AI called).`
-            : '';
-        const streamedReply = `${replyText}${providerNote}`.trim();
-
-        if (streamedReply) {
-          sendEvent('delta', { text: streamedReply });
-        }
-
-        const sources = (fullReport.evidence || [])
-          .filter((ev) => ev.sourceUrl)
-          .map((ev) => ({ url: ev.sourceUrl!, title: ev.documentTitle || ev.sourceName || ev.sourceUrl! }));
-
-        sendEvent('done', {
-          report: fullReport,
-          model: providerStatus.model,
-          sources,
-          incomplete: false,
-          executionStatus: 'completed',
-          providerStatus,
-        });
+      if (providerStatus.configuredProvider === 'local') {
+        sendEvent('error', { error: providerStatus.message, threadId, providerStatus });
         res.end();
         return;
       }
 
-      // Load prior messages for context
+      // Load exact prior messages for THIS thread and user only (deterministic ordering)
       const priorRows = db
         .prepare(
-          `SELECT role, content FROM agent_messages WHERE thread_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 8`
+          `SELECT id, role, content FROM agent_messages
+           WHERE thread_id = ? AND user_id = ?
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT 13`
         )
-        .all(threadId, userId) as Array<{ role: 'user' | 'assistant'; content: string }>;
-      const history = priorRows.reverse().slice(0, -1);
+        .all(threadId, userId) as Array<{ id: string; role: 'user' | 'assistant'; content: string }>;
 
-      // Build reference context strictly from real catalog tender & uploaded documents
+      const history = priorRows
+        .filter((row) => (parsed.data.regenerate ? true : row.id !== userMsgId))
+        .slice(0, 12)
+        .reverse()
+        .map(({ role, content }) => ({ role, content }));
+
+      // Attach tender context ONLY when the user explicitly selected or mentioned that tender
       const contextParts: string[] = [];
-
-      if (existingProfile && Object.keys(existingProfile).length > 0) {
-        contextParts.push(`Company Profile: ${JSON.stringify(existingProfile)}`);
-      }
 
       const selectedTender = tenderId
         ? AGENT_TENDER_CATALOG.find((t) => t.id === tenderId || t.externalId === tenderId) || null
@@ -377,7 +443,7 @@ export function mountAgentRoutes(app: express.Express) {
               messageText.toLowerCase().includes(t.id.toLowerCase())
           ) || null;
 
-      // Include uploaded document pages with exact document name & page number citations
+      // Include uploaded document pages only when documents belong to THIS thread
       const docRows = db
         .prepare(`SELECT * FROM agent_documents WHERE thread_id = ? AND user_id = ? ORDER BY uploaded_at DESC LIMIT 3`)
         .all(threadId, userId) as Array<Record<string, any>>;
@@ -416,14 +482,18 @@ export function mountAgentRoutes(app: express.Express) {
         isMsme: existingProfile.isMsme ?? null,
       };
 
-      contextParts.push(`Company Profile: ${JSON.stringify(normalizedProfile)}`);
-      contextParts.push(
-        parsedDocs.length === 0
-          ? `Documents Analyzed: 0 (${ZERO_DOCS_DISCLOSURE})`
-          : `Documents Analyzed: ${parsedDocs.length} (${parsedDocs.map((d) => `${d.fileName} · ${d.pageCount} pages`).join(', ')})`
+      const hasCompanyFacts = Boolean(
+        normalizedProfile.legalName ||
+          normalizedProfile.turnoverCr !== null ||
+          normalizedProfile.yearsExperience !== null ||
+          normalizedProfile.certifications.length > 0 ||
+          normalizedProfile.isMsme !== null
       );
 
       if (selectedTender) {
+        if (hasCompanyFacts) {
+          contextParts.push(`Company Profile: ${JSON.stringify(normalizedProfile)}`);
+        }
         const textDocs = parsedDocs.filter((d) => !d.isImage);
         const evItems = retrieveCitedEvidence({
           threadId,
@@ -460,85 +530,198 @@ export function mountAgentRoutes(app: express.Express) {
             `Official Portal URL: ${selectedTender.officialUrl}\n` +
             `Summary: ${selectedTender.summary}\n` +
             `Clauses: ${JSON.stringify(selectedTender.clauses || [])}\n` +
-            `Deterministic Eligibility Pre-Check: ${JSON.stringify(checks.map((c) => ({ criterion: c.criterionTitle, required: c.requiredValue, company: c.companyValue, status: c.status, clause: c.clauseRef })))}\n` +
+            `Eligibility Pre-Check: ${JSON.stringify(checks.map((c) => ({ criterion: c.criterionTitle, required: c.requiredValue, company: c.companyValue, status: c.status, clause: c.clauseRef })))}\n` +
             `Bid Readiness Score: ${prob.bidReadinessScore}/100 (Overall: ${prob.eligibilityStatus})\n` +
+            `Documents Analyzed: ${parsedDocs.length}${parsedDocs.length === 0 ? ` (${ZERO_DOCS_DISCLOSURE})` : ''}\n` +
             `Historical Win Data: ${INSUFFICIENT_WIN_PROBABILITY_DISCLOSURE}`
         );
-      } else if (/\b(compare|list|open tenders?|government tenders?|it tenders?|opportunities)\b/i.test(messageText)) {
-        const cmp = compareCatalogTenders(messageText);
-        const briefCatalog = (cmp.length > 0 ? cmp : AGENT_TENDER_CATALOG.slice(0, 6)).map((t) => ({
-          id: t.externalId,
-          title: t.title,
-          authority: t.authority,
-          state: t.state,
-          category: t.category,
-          valueCr: t.estimatedValueCr,
-          emdLakhs: t.emdLakhs,
-          closingAt: t.closingAt,
-          officialUrl: t.officialUrl,
-        }));
-        contextParts.push(`Platform Catalog Tenders (for reference/comparison):\n${JSON.stringify(briefCatalog)}`);
       }
 
-      if (/\b(winner|winners|competitor|competition|won|awarded|history|historical|win prob)\b/i.test(messageText)) {
-        const winners = queryHistoricalWinners(messageText);
-        contextParts.push(
-          `Verified Historical Award Lookup:\nConfirmed: ${JSON.stringify(winners.confirmed)}\nUnconfirmed/Candidate: ${JSON.stringify(winners.unconfirmed)}\nCoverage Note: ${winners.coverageNote}\nWin Probability Rule: If comparable verified sample size is <5, state "${INSUFFICIENT_WIN_PROBABILITY_DISCLOSURE}"`
-        );
-      }
+      const nativePdfInputs: BidMitraDocumentInput[] = [];
+      const MAX_NATIVE_PDF_BYTES = 5 * 1024 * 1024;
+      const agentDocsDir = path.join(getUploadBaseDir(), 'agent_documents');
 
-      if (/\b(emd|earnest money|pbg|performance security|working capital|calculate)\b/i.test(messageText)) {
-        const croreMatch = messageText.match(/(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(?:cr|crore|crores)\b/i);
-        const pctMatch = messageText.match(/(\d+(?:\.\d+)?)\s*%\s*emd|emd\s*(?:of|at|@)?\s*(\d+(?:\.\d+)?)\s*%/i);
-        const tvCr = croreMatch ? Number(croreMatch[1]) : selectedTender?.estimatedValueCr || 10;
-        const emdPct = pctMatch ? Number(pctMatch[1] || pctMatch[2]) : 2;
-        const calc = calculateEmdAndFinancials({
-          tenderValueCr: tvCr,
-          emdPct,
-          pbgPct: 5,
-          tenderFeeInr: selectedTender?.tenderFeeInr || 10000,
-          workingCapitalBufferPct: 15,
-          msmeExemptEmd: Boolean(normalizedProfile.isMsme),
-        });
-        contextParts.push(`Deterministic EMD/Financial Calculation (₹${tvCr} Cr @ ${emdPct}%): ${JSON.stringify(calc)}`);
-      }
+      if (parsedDocs.length > 0) {
+        for (let i = 0; i < parsedDocs.length; i += 1) {
+          const doc = parsedDocs[i];
+          const rawRow = docRows[i];
+          const readableChars = doc.pages.reduce(
+            (sum, p) => sum + String(p.text || '').replace(/\s+/g, '').length,
+            0
+          );
 
-      for (const doc of parsedDocs) {
-        const excerpt = doc.pages
-          .slice(0, 12)
-          .map((p) => `[Document: ${doc.fileName}, Page ${p.pageNumber}]\n${String(p.text || '').slice(0, 1600)}`)
-          .join('\n\n');
-        if (excerpt) {
-          contextParts.push(excerpt);
+          if (readableChars >= 20) {
+            const { selectedPages, omittedPageNumbers } = selectRelevantDocumentPages(doc, messageText, 14, 2600);
+            const sentList = selectedPages.map((p) => p.pageNumber).join(', ');
+            const omittedNote =
+              omittedPageNumbers.length > 0
+                ? ` | Omitted pages not sent: ${omittedPageNumbers.slice(0, 20).join(', ')}${omittedPageNumbers.length > 20 ? '…' : ''}`
+                : '';
+            const header = `[Uploaded Document: ${doc.fileName} | Total pages: ${doc.pageCount} | Pages provided: ${sentList}${omittedNote}]`;
+            const pageBlocks = selectedPages.map(
+              (p) => `[${doc.fileName}, Page ${p.pageNumber}]\n${String(p.text || '').trim()}`
+            );
+            contextParts.push([header, ...pageBlocks].join('\n\n'));
+          } else if (doc.mimeType === 'application/pdf' && rawRow?.stored_name) {
+            if (providerStatus.configuredProvider === 'ollama') {
+              sendEvent('error', {
+                error: `${doc.fileName} has no extractable text layer (it appears to be scanned/image-only). Local Ollama cannot read scanned PDFs directly—upload a text-based PDF or switch to AI_PROVIDER=gemini.`,
+                threadId,
+                providerStatus,
+              });
+              res.end();
+              return;
+            }
+            try {
+              const diskPath = safeResolveInside(agentDocsDir, String(rawRow.stored_name));
+              const stat = fs.statSync(diskPath);
+              if (stat.size > MAX_NATIVE_PDF_BYTES) {
+                contextParts.push(
+                  `[Uploaded Document: ${doc.fileName} | Note: Scanned PDF exceeds 5 MB direct-read limit; no text could be extracted.]`
+                );
+              } else {
+                const fileBytes = fs.readFileSync(diskPath);
+                nativePdfInputs.push({
+                  fileName: doc.fileName,
+                  mimeType: 'application/pdf',
+                  dataBase64: fileBytes.toString('base64'),
+                });
+                contextParts.push(
+                  `[Uploaded Document: ${doc.fileName} | Total pages: ${doc.pageCount} | Attached directly as native PDF because it had no extractable text layer. Cite exact page numbers from the PDF.]`
+                );
+              }
+            } catch {
+              contextParts.push(
+                `[Uploaded Document: ${doc.fileName} | Note: Stored PDF file could not be read from disk for native scanning.]`
+              );
+            }
+          }
         }
       }
 
-      const initialStatus =
-        docRows.length > 0
-          ? 'Reading tender…'
-          : /\b(find|search|latest|winner|award|open tender|current|recent)\b/i.test(messageText) || mode === 'research'
-          ? 'Searching…'
-          : 'Thinking…';
+      // Stage 4: Planning Mode for big multi-step tasks only (goal -> plan -> tools -> check -> report)
+      const usePlanningMode = shouldUsePlanningMode({
+        prompt: messageText,
+        agentMode: mode,
+        hasDocs: parsedDocs.length > 0,
+        hasSelectedTender: Boolean(selectedTender),
+      });
+
+      let planState: { goal: string; steps: PlanStepItem[] } | null = null;
+      let planRanWebSearch = false;
+      const webSources: Array<{ url: string; title: string; snippet?: string }> = [];
+
+      if (usePlanningMode) {
+        const planResult = await runPlanningWorkflow({
+          threadId,
+          prompt: messageText,
+          agentMode: mode,
+          parsedDocs,
+          selectedTender,
+          companyProfile: normalizedProfile,
+          onPlanUpdate: (state) => {
+            planState = state;
+            sendEvent('plan', state);
+          },
+          onStatus: (label) => sendEvent('status', { label }),
+        });
+        planState = { goal: planResult.goal, steps: planResult.steps };
+        planRanWebSearch = planResult.alreadyRanWebSearch;
+        for (const block of planResult.toolContextBlocks) {
+          contextParts.push(block);
+        }
+        contextParts.push(planResult.promptAddendum);
+        for (const item of planResult.webSources) {
+          webSources.push({ url: item.url, title: item.title, snippet: item.snippet });
+        }
+      }
+
+      // Stage 3: free live web search for current info with real, verified source links
+      const needsLiveWebSearch =
+        !planRanWebSearch && shouldRunWebSearch(messageText, mode, parsedDocs.length > 0);
+      if (needsLiveWebSearch) {
+        sendEvent('status', { label: 'Searching the web…' });
+        try {
+          const searchRes = await searchWebFree(messageText, 6);
+          contextParts.push(formatSearchContextForPrompt(searchRes));
+          for (const item of searchRes.results) {
+            webSources.push({ url: item.url, title: item.title, snippet: item.snippet });
+          }
+        } catch (searchErr) {
+          const reason = searchErr instanceof Error ? searchErr.message : 'Unable to complete web search.';
+          sendEvent('error', { error: `Web search failed: ${reason}`, threadId, providerStatus });
+          res.end();
+          return;
+        }
+      }
+
+      const initialStatus = usePlanningMode
+        ? 'Plan: Writing final report…'
+        : docRows.length > 0
+        ? 'Reading tender…'
+        : needsLiveWebSearch
+        ? 'Synthesizing sources…'
+        : providerStatus.configuredProvider === 'ollama'
+        ? `Thinking (${providerStatus.model})…`
+        : 'Thinking…';
 
       sendEvent('status', { label: initialStatus });
 
       let streamedTextSoFar = '';
-      const result = await streamBidMitraResponse({
-        prompt: messageText,
-        contextText: contextParts.join('\n\n'),
-        history,
-        agentMode: mode,
-        onStatus: (label) => sendEvent('status', { label }),
-        onDelta: (delta) => {
-          streamedTextSoFar += delta;
-          sendEvent('delta', { text: delta });
-        },
-        onReset: () => {
-          streamedTextSoFar = '';
-          sendEvent('reset', {});
-        },
-        signal: abortController.signal,
-      });
+      let result: {
+        text: string;
+        model: string;
+        sources: Array<{ url: string; title: string; snippet?: string }>;
+        incomplete: boolean;
+        incompleteReason?: string;
+      };
+
+      if (providerStatus.configuredProvider === 'ollama') {
+        const ollamaRes = await streamOllamaChat({
+          system: BIDMITRA_SYSTEM_INSTRUCTION,
+          history,
+          prompt: messageText,
+          contextText: contextParts.join('\n\n'),
+          onDelta: (delta) => {
+            streamedTextSoFar += delta;
+            sendEvent('delta', { text: delta });
+          },
+          signal: abortController.signal,
+        });
+        result = {
+          text: ollamaRes.text,
+          model: ollamaRes.model,
+          sources: webSources,
+          incomplete: abortController.signal.aborted,
+          incompleteReason: abortController.signal.aborted ? 'Generation stopped.' : undefined,
+        };
+      } else {
+        // Free web search runs server-side above; Gemini grounding stays off unless explicitly enabled.
+        const useGeminiGrounding = process.env.USE_GEMINI_SEARCH_GROUNDING === 'true' && !needsLiveWebSearch;
+        const geminiRes = await streamBidMitraResponse({
+          prompt: messageText,
+          contextText: contextParts.join('\n\n'),
+          documents: nativePdfInputs,
+          history,
+          agentMode: mode,
+          needsSearch: useGeminiGrounding,
+          onStatus: (label) => sendEvent('status', { label }),
+          onDelta: (delta) => {
+            streamedTextSoFar += delta;
+            sendEvent('delta', { text: delta });
+          },
+          onReset: () => {
+            streamedTextSoFar = '';
+            sendEvent('reset', {});
+          },
+          signal: abortController.signal,
+        });
+        const mergedMap = new Map<string, { url: string; title: string; snippet?: string }>();
+        for (const s of [...webSources, ...geminiRes.sources]) {
+          if (s.url && !mergedMap.has(s.url)) mergedMap.set(s.url, s);
+        }
+        result = { ...geminiRes, sources: Array.from(mergedMap.values()) };
+      }
 
       const doneAt = new Date().toISOString();
       const wasAborted = abortController.signal.aborted;
@@ -559,9 +742,43 @@ export function mountAgentRoutes(app: express.Express) {
         evidenceId: `web-${idx}`,
         label: s.title || s.url,
         url: s.url,
-        quote: s.url,
+        quote: s.snippet || s.url,
         verificationStatus: 'VERIFIED',
       }));
+
+      // Finalize Stage 4 report step if Planning Mode ran
+      let persistedStepEvents: Array<{ nodeName: string; status: string; message: string }> = [
+        {
+          nodeName: providerStatus.configuredProvider === 'ollama' ? 'nexus_ollama' : 'nexus_gemini',
+          status: executionStatus === 'completed' ? 'completed' : 'failed',
+          message:
+            executionStatus === 'completed'
+              ? `Answered via ${result.model}${result.sources.length ? ` (${result.sources.length} web sources)` : ''}`
+              : result.incompleteReason || `Response ${executionStatus} (${result.model})`,
+        },
+      ];
+
+      if (planState) {
+        const finalSteps = planState.steps.map((s) =>
+          s.id === 'report'
+            ? {
+                ...s,
+                status: (executionStatus === 'completed' ? 'completed' : 'failed') as PlanStepItem['status'],
+                detail:
+                  executionStatus === 'completed'
+                    ? `Report generated via ${result.model}${result.sources.length ? ` (${result.sources.length} web sources)` : ''}`
+                    : result.incompleteReason || `Report ${executionStatus}`,
+              }
+            : s
+        );
+        planState = { goal: planState.goal, steps: finalSteps };
+        sendEvent('plan', planState);
+        persistedStepEvents = finalSteps.map((s) => ({
+          nodeName: `plan_${s.phase}`,
+          status: s.status,
+          message: s.detail ? `${s.label}: ${s.detail}` : s.label,
+        }));
+      }
 
       // Save assistant message and update investigation row
       const assistantMsgId = generateId('msg');
@@ -577,16 +794,7 @@ export function mountAgentRoutes(app: express.Express) {
         nlp.language,
         mode,
         executionStatus,
-        JSON.stringify([
-          {
-            nodeName: 'bidmitra_gemini',
-            status: executionStatus === 'completed' ? 'completed' : 'failed',
-            message:
-              executionStatus === 'completed'
-                ? `Answered via ${result.model}`
-                : result.incompleteReason || `Response ${executionStatus} (${result.model})`,
-          },
-        ]),
+        JSON.stringify(persistedStepEvents),
         JSON.stringify(citations),
         doneAt
       );
@@ -612,8 +820,8 @@ export function mountAgentRoutes(app: express.Express) {
         db.prepare(
           `INSERT INTO agent_evidence
            (id, thread_id, user_id, document_id, source_name, source_url, document_title, page_number, clause_ref, quote_text, highlighted_span, verification_status, confidence, metadata_json, created_at)
-           VALUES (?, ?, ?, NULL, 'Google Search Grounding', ?, ?, NULL, 'Web Source', ?, NULL, 'VERIFIED', 0.9, '{}', ?)`
-        ).run(generateId('ev'), threadId, userId, s.url, s.title || s.url, s.url, doneAt);
+           VALUES (?, ?, ?, NULL, 'Live Web Search', ?, ?, NULL, 'Web Source', ?, NULL, 'VERIFIED', 0.9, '{}', ?)`
+        ).run(generateId('ev'), threadId, userId, s.url, s.title || s.url, s.snippet || s.url, doneAt);
       }
 
       const fullReport = getInvestigationReport(threadId, userId);
@@ -621,6 +829,7 @@ export function mountAgentRoutes(app: express.Express) {
         report: fullReport,
         model: result.model,
         sources: result.sources,
+        plan: planState,
         incomplete: executionStatus !== 'completed',
         incompleteReason: result.incompleteReason,
         executionStatus,

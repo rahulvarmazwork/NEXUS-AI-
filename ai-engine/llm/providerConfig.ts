@@ -24,24 +24,18 @@ export interface AiProviderStatus {
 }
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+export const FREE_TIER_GEMINI_MODELS = new Set<string>([
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
+]);
 
-export function getConfiguredAiProvider(): ConfiguredAiProvider {
-  const raw = (process.env.AI_PROVIDER || 'ollama').trim().toLowerCase();
-  if (raw === 'gemini') return 'gemini';
-  if (raw === 'local' || raw === 'fallback' || raw === 'deterministic') return 'local';
-  return 'ollama';
-}
-
-export function isPaidCloudAiAllowed(): boolean {
-  return (process.env.ALLOW_PAID_CLOUD_AI || '').trim().toLowerCase() === 'true';
-}
-
-export function getOllamaBaseUrl(): string {
-  return (process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').trim().replace(/\/$/, '');
-}
-
-export function getOllamaModel(): string {
-  return (process.env.OLLAMA_MODEL || 'llama3.2:3b').trim();
+export function getFreeTierGeminiModel(): string {
+  const requested = (process.env.GEMINI_MODEL || '').trim();
+  if (!requested) return DEFAULT_GEMINI_MODEL;
+  if (FREE_TIER_GEMINI_MODELS.has(requested)) return requested;
+  // Never allow a paid/non-free-tier model override under ₹0 budget enforcement.
+  return DEFAULT_GEMINI_MODEL;
 }
 
 export function readSanitizedGeminiKey(): string {
@@ -52,6 +46,35 @@ export function readSanitizedGeminiKey(): string {
 export function isGeminiKeyConfigured(): boolean {
   const key = readSanitizedGeminiKey();
   return Boolean(key && key !== 'MY_GEMINI_API_KEY');
+}
+
+export function getConfiguredAiProvider(): ConfiguredAiProvider {
+  const raw = (process.env.AI_PROVIDER || '').trim().toLowerCase();
+  if (raw === 'gemini') return 'gemini';
+  if (raw === 'ollama') return 'ollama';
+  if (raw === 'local' || raw === 'fallback' || raw === 'deterministic') return 'local';
+  // When AI_PROVIDER is not explicitly set, use free-tier Gemini if a server-side key is present
+  // and billing lock is not explicitly disabled; otherwise stay strictly on local Ollama.
+  if (isGeminiKeyConfigured() && (process.env.ALLOW_PAID_CLOUD_AI || '').trim().toLowerCase() !== 'false') {
+    return 'gemini';
+  }
+  return 'ollama';
+}
+
+export function isPaidCloudAiAllowed(): boolean {
+  const raw = (process.env.ALLOW_PAID_CLOUD_AI || '').trim().toLowerCase();
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  // Unset: allow only free-tier allowlisted Gemini models when key is configured on the server.
+  return isGeminiKeyConfigured() && getConfiguredAiProvider() === 'gemini';
+}
+
+export function getOllamaBaseUrl(): string {
+  return (process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').trim().replace(/\/$/, '');
+}
+
+export function getOllamaModel(): string {
+  return (process.env.OLLAMA_MODEL || 'llama3.2:3b').trim();
 }
 
 let cachedOllama: { baseUrl: string; value: boolean; checkedAt: number } | null = null;
@@ -95,6 +118,7 @@ export async function resolveAiProviderStatus(options?: { fresh?: boolean }): Pr
   const asOf = new Date().toISOString();
 
   if (configuredProvider === 'gemini') {
+    const activeGeminiModel = getFreeTierGeminiModel();
     if (!paidCloudAiAllowed) {
       return {
         configuredProvider,
@@ -102,8 +126,8 @@ export async function resolveAiProviderStatus(options?: { fresh?: boolean }): Pr
         statusCode: 'gemini_disabled',
         label: 'Gemini Disabled',
         message:
-          'Gemini provider disabled. Set ALLOW_PAID_CLOUD_AI=true on the server to enable Gemini API calls, or set AI_PROVIDER=ollama to use the local fallback engine.',
-        model: DEFAULT_GEMINI_MODEL,
+          'Gemini provider disabled by ALLOW_PAID_CLOUD_AI=false. Set ALLOW_PAID_CLOUD_AI=true on the server to enable free-tier Gemini API calls, or set AI_PROVIDER=ollama with a running Ollama server.',
+        model: activeGeminiModel,
         paidCloudAiAllowed,
         geminiKeyConfigured,
         ollamaReachable: false,
@@ -121,7 +145,7 @@ export async function resolveAiProviderStatus(options?: { fresh?: boolean }): Pr
         label: 'Gemini Key Missing',
         message:
           'Gemini API key missing. Add GEMINI_API_KEY in Settings > Secrets (or your hosting Environment variables) and restart the server.',
-        model: DEFAULT_GEMINI_MODEL,
+        model: activeGeminiModel,
         paidCloudAiAllowed,
         geminiKeyConfigured,
         ollamaReachable: false,
@@ -136,8 +160,8 @@ export async function resolveAiProviderStatus(options?: { fresh?: boolean }): Pr
       activeMode: 'gemini',
       statusCode: 'gemini_ready',
       label: 'Gemini Active',
-      message: `Gemini provider ready (${DEFAULT_GEMINI_MODEL}). API key stays strictly on the server.`,
-      model: DEFAULT_GEMINI_MODEL,
+      message: `Free-tier Gemini active (${activeGeminiModel}). Stops on quota limit with no paid fallback. API key stays strictly on the server.`,
+      model: activeGeminiModel,
       paidCloudAiAllowed,
       geminiKeyConfigured,
       ollamaReachable: false,
@@ -152,9 +176,9 @@ export async function resolveAiProviderStatus(options?: { fresh?: boolean }): Pr
       configuredProvider,
       activeMode: 'local-fallback',
       statusCode: 'local_fallback_active',
-      label: 'Local Fallback',
-      message: 'Local fallback engine active. No external or paid cloud AI calls are made.',
-      model: 'local-rule-engine-v1',
+      label: 'No Live AI Configured',
+      message: 'AI_PROVIDER is set to local. Configure GEMINI_API_KEY or a running Ollama server for live AI chat.',
+      model: 'none',
       paidCloudAiAllowed,
       geminiKeyConfigured,
       ollamaReachable: false,
@@ -172,7 +196,7 @@ export async function resolveAiProviderStatus(options?: { fresh?: boolean }): Pr
       activeMode: 'ollama',
       statusCode: 'ollama_ready',
       label: 'Ollama Active',
-      message: `Ollama server reachable (${ollamaModel}). Generating responses locally with zero paid cloud AI calls.`,
+      message: `Ollama server reachable (${ollamaModel}). Streaming responses locally with no cloud API cost.`,
       model: ollamaModel,
       paidCloudAiAllowed,
       geminiKeyConfigured,
@@ -187,9 +211,9 @@ export async function resolveAiProviderStatus(options?: { fresh?: boolean }): Pr
     configuredProvider,
     activeMode: 'local-fallback',
     statusCode: 'ollama_unavailable_fallback',
-    label: 'Local Fallback',
-    message: 'Ollama server unavailable — local fallback engine active (no paid cloud AI calls made).',
-    model: 'local-rule-engine-v1',
+    label: 'Ollama Unavailable',
+    message: `Ollama server is not reachable at ${ollamaUrl}. Start Ollama locally or configure GEMINI_API_KEY on the server.`,
+    model: ollamaModel,
     paidCloudAiAllowed,
     geminiKeyConfigured,
     ollamaReachable: false,
